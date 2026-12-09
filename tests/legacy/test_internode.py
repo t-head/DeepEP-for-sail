@@ -1,3 +1,4 @@
+import argparse
 import os
 import time
 import torch
@@ -5,6 +6,7 @@ import torch.distributed as dist
 
 # noinspection PyUnresolvedReferences
 import deep_ep
+from port_stats import best_control_group, sample_best
 from utils import spawn_with_store, init_dist, bench, bench_kineto, calc_diff, create_grouped_scores, inplace_unique, per_token_cast_to_fp8, per_token_cast_to_int8, per_token_cast_back, get_params, num_local_ranks_valid, per_token_cast_back_mxfp4_scale_layout
 
 # Test compatibility with low latency functions
@@ -357,8 +359,14 @@ def test_main(args, num_sms: int, local_rank: int, num_local_ranks: int, num_ran
     if local_rank == 0:
         print()
 
+    def rank_zero_config(results):
+        chunks = torch.tensor(results[:3] if rank == 0 else (0, 0, 0), dtype=torch.int32, device='cuda')
+        dist.broadcast(chunks, src=0, group=group)
+        return chunks.tolist()
+
     # Tune dispatch performance
-    best_dispatch_results = None
+    dispatch_handle = handle
+    dispatch_bests = {}
     for test_name in ('bf16', 'int8_groupwise', 'int8_channelwise'):
         current_input = dispatch_input[test_name]
         current_x = current_input['data']
@@ -369,7 +377,7 @@ def test_main(args, num_sms: int, local_rank: int, num_local_ranks: int, num_ran
         for nvl_chunk_size in range(4, 33, 4):
             for rdma_chunk_size in range(4, 33, 4):
                 config = deep_ep.Config(num_sms, nvl_chunk_size, nvl_buffer_size, rdma_chunk_size, rdma_buffer_size)
-                tune_args = {'x': current_x, 'handle': handle, 'config': config}
+                tune_args = {'x': current_x, 'handle': dispatch_handle, 'config': config}
                 t, notify_t = bench_kineto(lambda: buffer.dispatch(**tune_args), ('dispatch', 'notify'), barrier_comm_profiling=True, suppress_kineto_output=True, args=args)
                 if t < best_time:
                     best_time, best_results = t, (num_sms, nvl_chunk_size, rdma_chunk_size, notify_t)
@@ -379,25 +387,22 @@ def test_main(args, num_sms: int, local_rank: int, num_local_ranks: int, num_ran
             print(f'[tuning] Best dispatch ({test_name}): SMs {best_results[0]}, NVL chunk {best_results[1]}, RDMA chunk {best_results[2]}, NVL bytes {int(nvl_recv_bytes)}, RDMA bytes {int(rdma_send_bytes)}, transmit: {best_time * 1e6:.2f} us, notify: {best_results[3] * 1e6:.2f} us, BW: {rdma_send_bytes / 1e9 / best_time:.2f} GB/s (RDMA), {nvl_recv_bytes / 1e9 / best_time:.2f} GB/s (NVL)', flush=True)
             print('', flush=True)
 
-        if test_name == 'int8_channelwise':
-            # Gather INT8 the best config from rank 0
-            best_dispatch_results = torch.tensor([best_results[0], best_results[1], best_results[2]], dtype=torch.int32, device='cuda')
-            all_best_bf16_results_list = [torch.zeros_like(best_dispatch_results) for _ in range(torch.distributed.get_world_size())]
-            dist.all_gather(all_best_bf16_results_list, best_dispatch_results, group=group)
-            best_dispatch_results = all_best_bf16_results_list[0].tolist()
+        dispatch_bests[test_name] = best_results
+
+    best_dispatch_results = rank_zero_config(dispatch_bests['int8_channelwise'])
     dispatch_config = deep_ep.Config(best_dispatch_results[0], best_dispatch_results[1], nvl_buffer_size, best_dispatch_results[2], rdma_buffer_size)
 
     dispatch_args = {'x': x, 'num_tokens_per_rank': num_tokens_per_rank, 'num_tokens_per_rdma_rank': num_tokens_per_rdma_rank,
                      'is_token_in_rank': is_token_in_rank, 'num_tokens_per_expert': num_tokens_per_expert,
                      'config': dispatch_config if dispatch_config is not None else config}
-    recv_x, _, _, _, handle, _ = buffer.dispatch(**dispatch_args)
+    recv_x, _, _, _, combine_handle, _ = buffer.dispatch(**dispatch_args)
 
     # Tune combine performance
     best_time, best_results = 1e10, None
     for nvl_chunk_size in range(1, 8, 1):
         for rdma_chunk_size in range(12 if num_nodes == 2 else 8, 33, 4):
             config = deep_ep.Config(num_sms, nvl_chunk_size, nvl_buffer_size, rdma_chunk_size, rdma_buffer_size)
-            tune_args = {'x': recv_x, 'handle': handle, 'config': config}
+            tune_args = {'x': recv_x, 'handle': combine_handle, 'config': config}
             t, notify_t = bench_kineto(lambda: buffer.combine(**tune_args), ('combine', 'notify'), barrier_comm_profiling=True, suppress_kineto_output=True, args=args)
             if local_rank == 0:
                 print(f'[tuning] SMs {num_sms}, NVL chunk {nvl_chunk_size}, RDMA chunk {rdma_chunk_size}, transmit: {t * 1e6:.2f} us, notify: {notify_t * 1e6:.2f} us, BW: {combine_bf16_rdma_recv_bytes / 1e9 / t:.2f} GB/s (RDMA), {combine_bf16_nvl_send_bytes / 1e9 / t:.2f} GB/s (NVL) ', flush=True)
@@ -407,6 +412,33 @@ def test_main(args, num_sms: int, local_rank: int, num_local_ranks: int, num_ran
     if local_rank == 0:
         print(f'[tuning] Best combine: SMs {best_results[0]}, NVL chunk {best_results[1]}, RDMA chunk {best_results[2]}, NVL bytes {combine_bf16_nvl_send_bytes}, RDMA bytes {combine_bf16_rdma_recv_bytes}, transmit: {best_time * 1e6:.2f} us, notify: {best_results[3] * 1e6:.2f} us, BW: {combine_bf16_rdma_recv_bytes / 1e9 / best_time:.2f} GB/s (RDMA), {combine_bf16_nvl_send_bytes / 1e9 / best_time:.2f} GB/s (NVL)', flush=True)
         print('', flush=True)
+
+    if not getattr(args, 'port_balance', False):
+        return
+    control_group = best_control_group(group, local_rank)
+    if control_group is None:
+        return
+
+    def replay_best(op, dtype, payload, replay_handle, chunks):
+        sms, nvl, rdma = chunks
+        config = deep_ep.Config(sms, nvl, nvl_buffer_size, rdma, rdma_buffer_size)
+        fn = buffer.dispatch if op == 'dispatch' else buffer.combine
+        label = f'phase=best source_rank=0 op={op} dtype={dtype} SMs={sms} NVL={nvl} RDMA={rdma}'
+
+        def replay():
+            fn(x=payload, handle=replay_handle, config=config)
+
+        replay()  # Warm up before the first snapshot.
+        return sample_best(replay, control_group, group, local_rank, label, args.port_balance_tolerance)
+
+    try:
+        for dtype, results in dispatch_bests.items():
+            chunks = best_dispatch_results if dtype == 'int8_channelwise' else rank_zero_config(results)
+            if not replay_best('dispatch', dtype, dispatch_input[dtype]['data'], dispatch_handle, chunks):
+                return
+        replay_best('combine', 'bf16', recv_x, combine_handle, rank_zero_config(best_results))
+    finally:
+        dist.destroy_process_group(control_group)
 
 
 # noinspection PyUnboundLocalVariable
@@ -441,5 +473,13 @@ def test_loop(local_rank: int, num_local_ranks: int, args):
     dist.destroy_process_group()
 
 if __name__ == '__main__':
-    args = get_params()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--no-port-balance', dest='port_balance', action='store_false',
+                        help='disable Best replay and port sampling; use the same option on all nodes')
+    parser.add_argument('--port-balance-tolerance', type=float, default=2.0, metavar='PP',
+                        help='maximum deviation from equal share for load-sharing bonds, in percentage points '
+                             '(default: %(default)g). Shares include all port traffic during Best replay.')
+    args = get_params(parser)
+    if not 0 <= args.port_balance_tolerance <= 100:
+        parser.error('--port-balance-tolerance must be between 0 and 100 percentage points')
     spawn_with_store(test_loop, args=(args.num_pernode, args), nprocs=args.num_pernode)
