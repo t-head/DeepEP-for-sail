@@ -618,40 +618,57 @@ __device__ __forceinline__ void combine_recv_reduce_all(
 }
 
 template<int kNumTopk>
+__device__ __forceinline__ void load_combine_routes(
+        int token_idx, const int64_t* topk_idx, const float* topk_weights,
+        int (&reg_topk_idx)[kNumTopk], float (&reg_topk_weights)[kNumTopk]) {
+    #pragma unroll
+    for (int i = 0; i < kNumTopk; ++ i) {
+        reg_topk_idx[i] = static_cast<int>(__ldg(topk_idx + token_idx * kNumTopk + i));
+        reg_topk_weights[i] = __ldg(topk_weights + token_idx * kNumTopk + i);
+    }
+}
+
+template<int kNumTopk>
+__device__ __forceinline__ void reduce_combine_row(
+        void* combined_x, void* rdma_recv_x, int token_idx, size_t hidden_bf16_int4,
+        int num_max_dispatch_tokens_per_rank, int thread_id, int num_threads,
+        size_t num_bytes_per_slot_align, const int (&reg_topk_idx)[kNumTopk],
+        const float (&reg_topk_weights)[kNumTopk]) {
+    constexpr int kNumElemsPerInt4 = sizeof(int4) / sizeof(ppu_bfloat16);
+    for (int k = thread_id; k < hidden_bf16_int4; k += num_threads) {
+        float combined_values[kNumElemsPerInt4] = {0.0f};
+
+        combine_recv_reduce_all<kNumTopk, 0, kNumTopk, combine_topk_num_tiles_bf16<kNumTopk>()>(
+            combined_values, reg_topk_idx, reg_topk_weights, rdma_recv_x, token_idx,
+            num_max_dispatch_tokens_per_rank, num_bytes_per_slot_align, k);
+
+        // Write results
+        int4& combined_int4 = *reinterpret_cast<int4*>(combined_values);
+        auto combined_bf16 = reinterpret_cast<ppu_bfloat16*>(&combined_values);
+        #pragma unroll
+        for (int j = 0; j < kNumElemsPerInt4; ++ j)
+            combined_bf16[j] = static_cast<ppu_bfloat16>(combined_values[j]);
+        // Pair the bulk load's lane/register layout with a bulk store;
+        // top-k weights are uniform across hidden elements.
+        st_na_global_bulk(static_cast<int4*>(combined_x) + token_idx * hidden_bf16_int4 + k / WARP_SIZE * WARP_SIZE, combined_int4);
+    }
+}
+
+template<int kNumTopk>
 __device__ void combine_recv(void* combined_x, void* rdma_recv_x, const int64_t* topk_idx, const float* topk_weights,
     int num_combined_tokens, int kHidden, int num_max_dispatch_tokens_per_rank, int sm_id, int num_sms,
     int thread_id, int num_threads, const size_t num_bytes_per_slot_align) {
 
     constexpr int kNumElemsPerInt4 = sizeof(int4) / sizeof(ppu_bfloat16);
     const size_t hidden_bf16_int4 = kHidden / kNumElemsPerInt4;
-    const size_t hidden_bytes = kHidden * sizeof(ppu_bfloat16);
 
     for (int token_idx = sm_id; token_idx < num_combined_tokens; token_idx += num_sms) {
-        // Read top-k indices and weights
-        int reg_topk_idx[kNumTopk];
-        float reg_topk_weights[kNumTopk];
-        #pragma unroll
-        for (int i = 0; i < kNumTopk; ++ i) {
-            reg_topk_idx[i] = static_cast<int>(__ldg(topk_idx + token_idx * kNumTopk + i));
-            reg_topk_weights[i] = __ldg(topk_weights + token_idx * kNumTopk + i);
-        }
-        for (int k = thread_id; k < hidden_bf16_int4; k += num_threads) {
-            float combined_values[kNumElemsPerInt4] = {0.0f};
-
-            combine_recv_reduce_all<kNumTopk, 0, kNumTopk, combine_topk_num_tiles_bf16<kNumTopk>()>(
-                combined_values, reg_topk_idx, reg_topk_weights, rdma_recv_x, token_idx,
-                num_max_dispatch_tokens_per_rank, num_bytes_per_slot_align, k);
-
-            // Write results
-            int4& combined_int4 = *reinterpret_cast<int4*>(combined_values);
-            auto combined_bf16 = reinterpret_cast<ppu_bfloat16*>(&combined_values);
-            #pragma unroll
-            for (int j = 0; j < kNumElemsPerInt4; ++ j)
-                combined_bf16[j] = static_cast<ppu_bfloat16>(combined_values[j]);
-            // Pair the bulk load's lane/register layout with a bulk store;
-            // top-k weights are uniform across hidden elements.
-            st_na_global_bulk(static_cast<int4*>(combined_x) + token_idx * hidden_bf16_int4 + k / WARP_SIZE * WARP_SIZE, combined_int4);
-        }
+        int experts[kNumTopk];
+        float weights[kNumTopk];
+        load_combine_routes(token_idx, topk_idx, topk_weights, experts, weights);
+        reduce_combine_row(combined_x, rdma_recv_x, token_idx, hidden_bf16_int4,
+                           num_max_dispatch_tokens_per_rank, thread_id, num_threads,
+                           num_bytes_per_slot_align, experts, weights);
     }
 }
 
@@ -1000,13 +1017,13 @@ template <int kNumTopk>
 __device__ __forceinline__ void write_combine_recv_token_count(
         clock64_t* dump, int sm_id, int num_sms, int thread_id, int num_threads,
         int num_combined_tokens, int num_topk, const int64_t* topk_idx,
-        int* shared_num_tokens_received) {
+        int* shared_num_tokens_received, int first_token) {
     const int warp_id = thread_id / WARP_SIZE;
     const int lane_id = get_lane_id();
     const int num_recv_warps = num_threads / WARP_SIZE;
     const int recv_topk = kNumTopk ? kNumTopk : num_topk;
     int recv_tokens = 0;
-    for (int64_t token_idx = sm_id + static_cast<int64_t>(warp_id) * num_sms;
+    for (int64_t token_idx = first_token + static_cast<int64_t>(warp_id) * num_sms;
          token_idx < num_combined_tokens; token_idx += static_cast<int64_t>(num_sms) * num_recv_warps) {
         for (int i = lane_id; i < recv_topk; i += WARP_SIZE)
             recv_tokens += __ldg(topk_idx + token_idx * recv_topk + i) >= 0;
@@ -1020,6 +1037,25 @@ __device__ __forceinline__ void write_combine_recv_token_count(
         for (int w = 0; w < num_recv_warps; ++w)
             block_recv_tokens += shared_num_tokens_received[w];
         WRITE_PROFILER_TOKEN_COUNT(dump, sm_id, COMBINE_RECV_TOKENS, block_recv_tokens);
+    }
+}
+
+// The caller partitions each row into jobs of exactly kTileVectors warp stripes.
+constexpr int kCombineGroupVectorsPerWarp = 8;
+
+template <int kTileVectors>
+__device__ __forceinline__ void combine_group_send_tile(const int4* src, int4* dst, int begin, bool remote) {
+    uint4 values[kTileVectors];
+    #pragma unroll
+    for (int i = 0; i < kTileVectors; ++i) {
+        const int column = begin + i * WARP_SIZE;
+        values[i] = __ppu_global_ldg_bulk_b32x4(src + column);
+    }
+    #pragma unroll
+    for (int i = 0; i < kTileVectors; ++i) {
+        const int column = begin + i * WARP_SIZE;
+        if (remote) RemoteStore128NCP(dst + column, values[i]);
+        else LocalStore128CG(dst + column, values[i]);
     }
 }
 
@@ -1045,7 +1081,7 @@ combine(void* combined_x,
         // it; for a static kNumTopk it is redundant and gets dropped.
         int num_topk,
         int num_experts, int rank, int num_ranks,
-        int num_warp_groups, int num_warps_per_group,
+        int num_warp_groups, int num_warps_per_group, int group_width,
         int phases, bool zero_copy, bool round_scale,
         volatile uintptr_t* profiler_info,
         typename Backend::Handle comm_handle) {
@@ -1099,12 +1135,44 @@ if constexpr (!kSkipCompile) {
     const size_t num_bytes_per_slot_align = align<size_t>(num_bytes_per_slot, SIZE_512B);
     bool fuseQuant = kUse8Bits and (not zero_copy) and kIcnOnly and (kQuantSize);
 
+    constexpr bool kGrouped = kCombineTokenBalanced && !kOverlap && kIcnOnly && !kUse8Bits;
+    // The host passes the same partition it used to size the launch. This also
+    // fixes the completion-flag layout, independently of local tokens/grid size.
+    EP_DEVICE_ASSERT(!kGrouped || (group_width > 0 && group_width <= WARP_SIZE));
+    const int peer_groups = ceil_div(num_local_experts, group_width);
+    const int send_groups = peer_groups * num_ranks;
+    // Start reduction on CTAs with fewer sends. Two CTAs can share a wide
+    // row when there are enough blocks to process all tokens concurrently.
+    const int worker = kGrouped ? (sm_id + num_sms - send_groups % num_sms) % num_sms : sm_id;
+    const bool split = kGrouped && num_sms % 2 == 0 && num_combined_tokens <= num_sms / 2 &&
+                       hidden_bf16_int4 > num_threads;
+    const int recv_block = split ? worker / 2 : worker;
+    const int recv_blocks = split ? num_sms / 2 : num_sms;
+    const int recv_column = split ? thread_id + worker % 2 * num_threads : thread_id;
+    const int recv_stride = split ? 2 * num_threads : num_threads;
+
+    auto wait_groups = [&]() {
+        for (int g = thread_id; g < send_groups; g += num_threads) {
+            const int src = g / peer_groups;
+            const int head = src * num_local_experts + (g % peer_groups) * group_width;
+            const auto start = clock64();
+            while (!ld_acquire_sys_global(rdma_recv_flag + head)) {}
+            if (worker == num_sms - 1 && combine_wait_recv_cost_stats)
+                atomicAdd(reinterpret_cast<unsigned long long*>(combine_wait_recv_cost_stats + src), clock64() - start);
+        }
+    };
+
     // Sending phase
     if ((phases & LOW_LATENCY_SEND_PHASE) == 0)
         goto LOW_LATENCY_COMBINE_RECV;
 
     // Clean up next buffer
-    if (sm_id == 0 and warp_group_id == 0 and sub_warp_id == 0) {
+    if constexpr (kGrouped) {
+        if (sm_id == 0) {
+            for (int i = thread_id; i < num_next_clean_count; i += num_threads) next_clean[i] = 0;
+            __syncthreads();
+        }
+    } else if (sm_id == 0 and warp_group_id == 0 and sub_warp_id == 0) {
         #pragma unroll
         for (int i = lane_id; i < num_next_clean_count; i += 32)
             next_clean[i] = 0;
@@ -1211,6 +1279,72 @@ if constexpr (!kSkipCompile) {
                 __syncwarp();
                 INSPECT_PARTIAL(COMBINE_SEND_NOTIFY, false);
             }
+        } else if constexpr (kGrouped) {
+            [[maybe_unused]] int64_t sent = 0;
+            const size_t pitch = size_t(num_ranks) * num_max_dispatch_tokens_per_rank;
+            const auto* rows = static_cast<const int4*>(zero_copy ? rdma_send_x : x);
+            for (int task = sm_id; task < send_groups; task += num_sms) {
+                // The first CTA handles our own first group, publishing cleanup
+                // before any peer receives its first group flag from this rank.
+                const int peer = task / peer_groups;
+                const int dst = (rank + peer) % num_ranks;
+                const int first = (task % peer_groups) * group_width;
+                const int count = min(group_width, num_local_experts - first);
+                const auto base = Backend::p2p_ptr(comm_handle, reinterpret_cast<uint64_t>(rdma_recv_x), rank, dst);
+                // Each lane owns one expert. Inclusive ends let a ballot locate
+                // the expert for any packed row, including runs of empty experts.
+                int length = 0, offset = 0;
+                if (lane_id < count)
+                    unpack2(__ldg(layout_range + (first + lane_id) * num_ranks + dst), length, offset);
+                int end = length;
+                #pragma unroll
+                for (int d = 1; d < WARP_SIZE; d *= 2) {
+                    const int left = __shfl_up_sync(0xffffffff, end, d);
+                    if (lane_id >= d) end += left;
+                }
+                const int total = __shfl_sync(0xffffffff, end, WARP_SIZE - 1);
+                if constexpr (kEnableProfiler) sent += total;
+                // A warp pushes up to 4 KiB of a row directly to its destination.
+                constexpr int vectors = kHidden / kNumElemsPerInt4;
+                constexpr int tile_words = kCombineGroupVectorsPerWarp * WARP_SIZE;
+                constexpr int parts = (vectors + tile_words - 1) / tile_words;
+                // Spread the 512-byte vectors evenly over the row's send jobs.
+                constexpr int stripes = (vectors + WARP_SIZE - 1) / WARP_SIZE;
+                constexpr int stripes_per_part = stripes / parts;
+                constexpr int wider_parts = stripes % parts;
+                for (int job = warp_id; job < total * parts; job += num_threads / WARP_SIZE) {
+                    const int row = job / parts;
+                    const int part = job % parts;
+                    const int begin = (part * stripes_per_part + min(part, wider_parts)) * WARP_SIZE;
+                    const int owner = __ffs(__ballot_sync(0xffffffff, end > row)) - 1;
+                    const int expert = first + owner;
+                    const size_t packed = size_t(expert) * pitch + row +
+                            __shfl_sync(0xffffffff, offset + length - end, owner);
+                    const int token = static_cast<int>(__ldg(src_info + packed));
+                    const size_t slot = size_t(rank * num_local_experts + expert) * num_max_dispatch_tokens_per_rank + token;
+                    auto* inbox = reinterpret_cast<int4*>(base + slot * num_bytes_per_slot_align);
+                    if (wider_parts != 0 && part < wider_parts) {
+                        combine_group_send_tile<stripes_per_part + 1>(rows + packed * vectors, inbox, begin, dst != rank);
+                    } else {
+                        combine_group_send_tile<stripes_per_part>(rows + packed * vectors, inbox, begin, dst != rank);
+                    }
+                }
+                __syncthreads();
+                if (thread_id == 0) {
+                    // Each peer waits for all groups, so ordering its first
+                    // flag after our local cleanup suffices for buffer reuse.
+                    if (dst != rank && first == 0) {
+                        while (!ld_acquire_sys_global(rdma_recv_flag + rank * num_local_experts)) {}
+                    }
+                    auto* flag = rdma_recv_flag + rank * num_local_experts + first;
+                    const auto remote = Backend::p2p_ptr(comm_handle, reinterpret_cast<uint64_t>(flag), rank, dst);
+                    st_release_sys_global(reinterpret_cast<int64_t*>(remote), int64_t(1));
+                }
+            }
+            if constexpr (kEnableProfiler) {
+                if (dump && thread_id == 0) WRITE_PROFILER_TOKEN_COUNT(dump, sm_id, COMBINE_SEND_TOKENS, sent);
+            }
+            INSPECT(COMBINE_SEND_NOTIFY, false);
         } else {
             // Token-balanced: block-level token-parallel combine send
             // Each block handles tasks_per_block tasks; all warps share token processing
@@ -1518,18 +1652,15 @@ if constexpr (!kSkipCompile) {
     if ((phases & LOW_LATENCY_RECV_PHASE) == 0)
         goto LOW_LATENCY_COMBINE_FINALIZE;
 
-    // Wait all ranks to arrive.
-    if constexpr (kCombineTokenBalanced and (not kOverlap)) {
-        // Token-balanced non-overlap launch: thread-level parallel wait, no warp
-        // restriction. This mirrors the token-balanced send branch, which likewise
-        // only runs under `not kOverlap`. Each thread with tid < num_experts waits
-        // exactly one flag (no loop for e<=128). For e > num_threads, threads stride
-        // to cover all experts.
-        //
-        // EIC must finish its endpoint CQE checks and visibility fence before any
-        // block starts reduction. Block 0 waits on P2P flags and consumes remote
-        // notifications; a grid sync releases all blocks.
-        // Other backends and ICN-only retain per-block flag waits and block sync.
+    // Static BF16 ICN waits per row inside combine_recv. Dynamic top-k
+    // needs all groups ready before entering its existing reduction loop.
+    if constexpr (kGrouped) {
+        if constexpr (kNumTopk == 0) {
+            wait_groups();
+            __syncthreads();
+        }
+    } else if constexpr (kCombineTokenBalanced and (not kOverlap)) {
+        // EIC drains receive CQEs on block 0 before the grid barrier.
         const bool recv_grid_sync = !kIcnOnly && Backend::use_ll_combine_recv_grid_sync(comm_handle);
         if (!recv_grid_sync || sm_id == 0) {
             const int tid = threadIdx.x;
@@ -1616,9 +1747,29 @@ if constexpr (!kSkipCompile) {
                 num_threads, num_bytes_per_slot_align, num_topk);
         } else {
             combine_recv_dynamic(combined_x, rdma_recv_x, topk_idx, topk_weights,
-                num_combined_tokens, kHidden, num_max_dispatch_tokens_per_rank, sm_id, num_sms, thread_id,
-                num_threads, num_bytes_per_slot_align, num_topk);
+                num_combined_tokens, kHidden, num_max_dispatch_tokens_per_rank, recv_block, recv_blocks, recv_column,
+                recv_stride, num_bytes_per_slot_align, num_topk);
         }
+    } else if constexpr (kGrouped) {
+        for (int token = recv_block; token < num_combined_tokens; token += recv_blocks) {
+            int experts[kNumTopk];
+            float weights[kNumTopk];
+            load_combine_routes(token, topk_idx, topk_weights, experts, weights);
+
+            // Use physical thread IDs even when two CTAs share the row.
+            for (int i = thread_id; i < kNumTopk; i += num_threads) {
+                const int e = static_cast<int>(__ldg(topk_idx + size_t(token) * kNumTopk + i));
+                if (e < 0) continue;
+                const int head = e - (e % num_local_experts) % group_width;
+                while (!ld_acquire_sys_global(rdma_recv_flag + head)) {}
+            }
+            __syncthreads();
+            reduce_combine_row(combined_x, rdma_recv_x, token, hidden_bf16_int4,
+                               num_max_dispatch_tokens_per_rank, recv_column, recv_stride,
+                               num_bytes_per_slot_align, experts, weights);
+        }
+        // Drain even unreferenced groups before the buffer can be reused.
+        if (worker == num_sms - 1) wait_groups();
     } else if (kUse8Bits) {
         quant_fuse_combine_recv<kUseFP8, kUseINT8, kQuantSize, kNumTopk>(combined_x, rdma_recv_x, topk_idx, topk_weights,
             num_combined_tokens, kHidden, num_max_dispatch_tokens_per_rank, sm_id, num_sms, thread_id,
@@ -1634,15 +1785,17 @@ if constexpr (!kSkipCompile) {
     LOW_LATENCY_COMBINE_FINALIZE:
     if constexpr (kEnableProfiler) {
         if (phases & LOW_LATENCY_SEND_PHASE) {
-            if (dump and thread_id == 0)
+            if (!kGrouped && dump && thread_id == 0)
                 write_combine_send_token_count<kOverlap>(
                     dump, sm_id, num_sms, num_experts, num_local_experts,
                     num_ranks, num_warp_groups, block_m, layout_range, packed_recv_count);
         }
         if (phases & LOW_LATENCY_RECV_PHASE) {
             if (dump) {
-                write_combine_recv_token_count<kNumTopk>(dump, sm_id, num_sms, thread_id,
-                    num_threads, num_combined_tokens, num_topk, topk_idx, shared_num_tokens_received);
+                // Count a split row only once.
+                write_combine_recv_token_count<kNumTopk>(dump, sm_id, recv_blocks, thread_id,
+                    num_threads, recv_column == thread_id ? num_combined_tokens : 0,
+                    num_topk, topk_idx, shared_num_tokens_received, recv_block);
             }
             start_time = 0ll;
             INSPECT(COMBINE_EXIT, false);

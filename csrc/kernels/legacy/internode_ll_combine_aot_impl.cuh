@@ -59,8 +59,9 @@ void combine_aot_impl(DEEPEP_LL_COMBINE_AOT_PARAMS) {
     // definition) so no other path can mistake it for a global expert limit.
     constexpr int kNumMaxLocalExperts = 512;
     int num_warp_groups, num_warps_per_group, num_recv_per_sm, num_warps;
-    // Expert capacity is branch-specific: the three launch configurations below
-    // map experts onto blocks in three different ways, so each one sets its own
+    int group_width = 1;
+    // Expert capacity is branch-specific: the launch configurations below
+    // map experts onto blocks in different ways, so each one sets its own
     // limit and the shared assert after the branch just enforces it. Seeded with
     // an impossible capacity so that a future branch which forgets to assign it
     // trips the assert instead of reading an indeterminate value.
@@ -97,59 +98,10 @@ void combine_aot_impl(DEEPEP_LL_COMBINE_AOT_PARAMS) {
         // in shared memory, which is indexed by *local* expert id.
         max_supported_experts = kNumMaxLocalExperts * num_ranks;
     } else if (env.combine_token_balanced && !overlap) {
-        // Token-balanced combine: control plane (wait/flag) decoupled from data plane.
-        // Use full num_device_sms and blockDim=1024 (32 warps) so Phase 3 (token-parallel
-        // send) and Phase 6 (combine reduce) exploit full SM parallelism. Only the first
-        // num_warp_groups warps participate in the wait phase; the rest are pure data warps.
-        num_sms = num_device_sms;
-        num_warp_groups = ceil_div(num_experts, num_sms);
-        num_warp_groups = min(num_warp_groups, kNumMaxWarpGroups);
-        num_warps_per_group = 1;  // control-plane uses 1 warp per expert slot
-        num_warps = maxWarps;      // data plane uses full 32 warps
-        // Optional overrides (only honored under combine_token_balanced=1).
-        // Motivation: default grid=num_device_sms over-provisions for small
-        // num_experts (e.g. 128exp on 39-SM leaves 7 idle blocks doing ctrl-plane
-        // overhead only). Env-driven pinning lets us reclaim occupancy without
-        // adding a new kernel path.
-        if (env.combine_num_sms > 0) {
-            num_sms = env.combine_num_sms;
-            num_warp_groups = ceil_div(num_experts, num_sms);
-            num_warp_groups = min(num_warp_groups, kNumMaxWarpGroups);
-            EP_HOST_ASSERT(num_warp_groups > 0 && num_warp_groups <= 32 &&
-                "DEEPEP_COMBINE_NUM_SMS override yields invalid num_warp_groups");
-        }
-        if (env.combine_num_warps > 0) {
-            EP_HOST_ASSERT(env.combine_num_warps >= 1 && env.combine_num_warps <= 32 &&
-                "DEEPEP_COMBINE_NUM_WARPS must be within [1, 32]");
-            // The control plane sends one completion flag per task, with one warp
-            // per task, so the block needs at least tasks_per_block warps. Assert
-            // against the unclamped ceil_div(num_experts, num_sms) rather than
-            // num_warp_groups, which is capped at kNumMaxWarpGroups and would be a
-            // too-weak lower bound when experts far exceed num_sms.
-            const int tasks_per_block = ceil_div(num_experts, num_sms);
-            EP_HOST_ASSERT(env.combine_num_warps >= tasks_per_block &&
-                "DEEPEP_COMBINE_NUM_WARPS must cover tasks_per_block=ceil(num_experts/num_sms) (one warp sends each task's completion flag)");
-            num_warps = env.combine_num_warps;
-        }
-        num_recv_per_sm = ceil_div(num_combined_tokens, num_sms);
-        EP_HOST_ASSERT(num_warp_groups > 0 and num_recv_per_sm >= 0);
-        // Token-balanced requires tasks_per_block = ceil(num_experts/num_sms) <= WARP_SIZE
-        // (see Phase 1 smem, sized WARP_SIZE with one lane per task). Check the UNCLAMPED
-        // ceil_div here: num_warp_groups was capped at kNumMaxWarpGroups above, so
-        // asserting on it would silently pass whenever tasks_per_block exceeds the cap.
-        EP_HOST_ASSERT(ceil_div(num_experts, num_sms) <= WARP_SIZE &&
-            "Token-balanced combine: ceil(num_experts/num_sms) exceeds WARP_SIZE");
-        // kNumMaxWarpGroups does not apply here. It is the count of usable PTX named
-        // barrier IDs, and only the baseline send/wait paths derive a barrier ID from
-        // warp_group_id; the token-balanced kernel never reads num_warp_groups.
-        // Its backend-selected receive grid barrier needs no warp-group barrier ID. The real
-        // bound is the per-block task fan-out asserted just above: one lane per task
-        // in a WARP_SIZE-wide smem array, i.e. num_experts <= num_sms * WARP_SIZE.
-        // Expressing it in the shared assert's terms makes that assert a no-op for
-        // this branch, which is intentional -- the tighter check owns the constraint
-        // and, unlike a num_device_sms-based bound, it stays correct when
-        // DEEPEP_COMBINE_NUM_SMS overrides the grid.
-        max_supported_experts = num_sms * WARP_SIZE;
+        max_supported_experts = configureTokenBalancedCombine(
+            is_icn_only(icn_use) && !use_fp8 && !use_int8, num_device_sms, num_experts, num_ranks,
+            num_max_dispatch_tokens_per_rank, num_combined_tokens, hidden,
+            num_sms, num_warps, num_warp_groups, num_warps_per_group, group_width);
     } else {
         const bool need_half = not fits_experts(num_device_sms, maxWarps);
         const bool half_warps = need_half and fits_experts(num_device_sms * 2, maxWarps / 2);
@@ -181,13 +133,6 @@ void combine_aot_impl(DEEPEP_LL_COMBINE_AOT_PARAMS) {
     auto atomic_clean_flag = static_cast<int*>(workspace);
     auto atomic_finish_counter_per_expert = atomic_clean_flag + 1;
     EP_HOST_ASSERT((1 + num_experts) * sizeof(int) <= NUM_WORKSPACE_BYTES);
-    // See dispatch_aot: capacity is derived from the device, not hard-coded. Unlike
-    // dispatch there is no single formula, because combine has three launch shapes.
-    // For the overlap branch the value is `kNumMaxLocalExperts * num_ranks`, which
-    // (integer division) already implies `num_experts / num_ranks <= kNumMaxLocalExperts`,
-    // i.e. the shared prefix-sum array is in range; the kernel re-checks that with
-    // EP_DEVICE_ASSERT. The other two branches never touch that array, so they must
-    // not be constrained by it.
     EP_HOST_ASSERT(num_experts <= max_supported_experts &&
         "num_experts exceeds this combine launch configuration's capacity");
 
@@ -253,7 +198,7 @@ LAUNCH_KERNEL(&cfg, combine_func, \
               num_max_dispatch_tokens_per_rank, \
               num_topk, \
               num_experts, rank, num_ranks, \
-              num_warp_groups, num_warps_per_group, \
+              num_warp_groups, num_warps_per_group, group_width, \
               phases, zero_copy, round_scale, profiler_info, (HANDLE)); } break
 
     with_ll_backend([&](auto backend) {
