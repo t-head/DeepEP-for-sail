@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "21c834eafa42db05ab092eca806066361f7bc609",
+    "input_fingerprint": "ea161526f86a58798d624c69d6e119f5f529dd8e104ca49f241dc37b4eef2e5c",
+    "omitted_patches": [],
+    "pr_number": 11,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-low-latency"
+      ],
+      "reason": "`deep_ep/include/deep_ep/legacy/impls/internode_ll_combine.cuh` changes token-balanced combine send behavior in the low-latency internode path (new small-batch warp/task assignment, ordered sparse quantized ICN send mapping, and fallback to prefix-sum token partitioning), which is the core communication contract change; `csrc/kernels/legacy/internode_ll_combine_aot_impl.cuh` and `csrc/kernels/legacy/internode_ll_jit_host.cpp` only align host-side constraints/comments for that same LL combine path."
+    },
+    "run_number": 38
+  },
+  "pending_run_id": 48755706408,
+  "reviewers": {
+    "v1-low-latency": 34477619
+  }
+}
