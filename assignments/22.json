@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "main",
+    "head_sha": "22cf9ecd50cb224d196b2c2ee80491bc7d14d330",
+    "input_fingerprint": "3358fc135d471733624bce28a6776d60edd902ec706fd36d370e3b0186fc2531",
+    "omitted_patches": [],
+    "pr_number": 22,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": ".agents/skills/commit/SKILL.md adds new review-policy guidance under \"Issue and PR Assignment\" for how PRs/issues should be assigned, which is part of contribution/review maintenance rules rather than CI execution or communication/runtime/provider behavior."
+    },
+    "run_number": 37
+  },
+  "pending_run_id": 48754745546,
+  "reviewers": {
+    "workflow": 340521072
+  }
+}
