@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <deep_ep/legacy/common/configs.cuh>
 #include "deep_ep/common/exception.cuh"
 #include "hggc_ad.h"
@@ -27,11 +28,7 @@ struct KernelEnvCache {
     bool all_warps_send;
     bool combine_token_balanced;
     bool dispatch_token_balanced;
-    // Optional overrides for the token-balanced combine launcher shape.
-    // Only consulted when combine_token_balanced==true. 0 means auto (unchanged behavior).
-    // Rationale: the default token-balanced launch uses grid=num_device_sms + blockDim=1024,
-    // which over-provisions for small num_experts (e.g. 128exp on 39-SM leaves 7 idle blocks).
-    // These envs let a user pin grid/block to reclaim occupancy.
+    // Token-balanced launch overrides (0 = automatic).
     int  combine_num_sms;
     int  combine_num_warps;
     // Force the combine kernel's num_topk fallback (the runtime-num_topk
@@ -73,6 +70,51 @@ inline const KernelEnvCache& getKernelEnvCache() {
         return c;
     }();
     return cfg;
+}
+
+// Both launchers must use the same block shape and task limits.
+inline int configureTokenBalancedCombine(bool grouped_icn, int device_sms, int experts, int ranks,
+                                         int capacity, int tokens, int hidden, int& blocks, int& warps,
+                                         int& warp_groups, int& warps_per_group, int& group_width) {
+    const auto& env = getKernelEnvCache();
+    const auto div_up = [](int n, int d) { return n / d + (n % d != 0); };
+    warps = env.combine_num_warps > 0 ? env.combine_num_warps : (grouped_icn ? 16 : 32);
+    EP_HOST_ASSERT(warps <= 32);
+    group_width = 1;
+    if (!grouped_icn) {
+        // One warp per completion flag and one lane per prefix-sum entry.
+        blocks = env.combine_num_sms > 0 ? env.combine_num_sms : device_sms;
+        const int tasks = div_up(experts, blocks);
+        EP_HOST_ASSERT(tasks <= WARP_SIZE && tasks <= warps &&
+                       "Token-balanced combine needs one warp per expert task");
+        warp_groups = std::min(tasks, 15);
+        warps_per_group = 1;
+        return blocks * WARP_SIZE;
+    }
+
+    // Grouped BF16 sends walk peer groups in grid strides. Reserve spare
+    // blocks for reducing independent columns when only a few tokens arrive.
+    const int local = experts / ranks;
+    const int groups = std::max(4, div_up(capacity, 8));
+    group_width = std::clamp(div_up(local, groups), 4, WARP_SIZE);
+    const int nominal_send = ranks * div_up(local, group_width);
+    // The homogeneous communicator's physical SM count defines the canonical
+    // two-block-per-SM send wave. Keep this partition independent of rank-local
+    // token counts and launch overrides: it also determines completion flags.
+    // Rebalance larger batches only when every peer gets equal, whole groups.
+    const int balanced_groups = 2 * device_sms;
+    if (capacity >= 64 && nominal_send % device_sms != 0 &&
+        balanced_groups % ranks == 0 && experts >= balanced_groups &&
+        experts % balanced_groups == 0 && experts / balanced_groups <= WARP_SIZE)
+        group_width = experts / balanced_groups;
+    const int send = ranks * div_up(local, group_width);
+    const int64_t recv = int64_t(tokens) * div_up(hidden, 256 * warps);
+    const int budget = device_sms * std::min(2, 32 / warps);
+    blocks = env.combine_num_sms > 0 ? env.combine_num_sms : static_cast<int>(std::min<int64_t>(budget, send + recv));
+    EP_HOST_ASSERT(!env.enable_profiler || blocks <= 2 * device_sms);
+    warp_groups = 1;
+    warps_per_group = warps;
+    return experts;
 }
 
 // TODO: runtime do not support hggcLaunchKernelExAD yet, munally workaround here
