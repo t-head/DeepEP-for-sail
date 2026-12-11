@@ -5,7 +5,14 @@
 #include <deep_ep/legacy/common/ibgda_device.cuh>
 #endif
 #include <deep_ep/legacy/common/profiler.cuh>
+
+#if defined(DEEPEP_USE_SDK_2V3)
+#include <sail/cooperative_groups.h>
+namespace cg = sail::cooperative_groups;
+#else
 #include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#endif
 #include <hggc_fp8.h>
 
 namespace deep_ep::legacy {

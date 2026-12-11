@@ -155,7 +155,11 @@ void combine_reduce(const int& lane_idx, int (&topk_slot_idx)[kNumValidTopk],
                 auto bf162_view = reinterpret_cast<ppu_bfloat162*>(&casted_value);
                 #pragma unroll
                 for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
+#if defined(DEEPEP_USE_SDK_2V3)
+                    bf162_view[l] = __hg_float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
+#else
                     bf162_view[l] = __float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
+#endif
                 dst_buffer_ptr[i * (kUnrollFactor * 32) + j * 32 + lane_idx] = casted_value;
             }
         }
@@ -302,7 +306,11 @@ void combine_reduce_bulk(int (&topk_slot_idx)[kNumValidTopk], vec_t* dst_buffer_
                 auto bf162_view = reinterpret_cast<ppu_bfloat162*>(&casted_value);
                 #pragma unroll
                 for (int l = 0; l < kNumElemsPerVec / 2; ++ l)
+#if defined(DEEPEP_USE_SDK_2V3)
+                    bf162_view[l] = __hg_float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
+#else
                     bf162_view[l] = __float22bfloat162_rn(reduced[j * (kNumElemsPerVec / 2) + l]);
+#endif
                 bulk_store(dst_buffer_ptr + base + j * 32, casted_value);
             }
         }

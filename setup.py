@@ -249,6 +249,9 @@ if __name__ == '__main__':
                         'csrc/kernels/backend/hggc_driver.cu'])
 
     sdk_home = Path(sdk_dir if build_mode == 'sdk' else output_dir)
+    if (sdk_home / 'include/sail/cooperative_groups.h').is_file():
+        cxx_flags.append('-DDEEPEP_USE_SDK_2V3')
+        hgcc_flags.append('-DDEEPEP_USE_SDK_2V3')
     include_dirs = [f'{current_dir}/third-party/fmt/include', 'csrc/legacy', f'{current_dir}/csrc/',
                     f'{current_dir}/csrc/kernels/legacy', f'{current_dir}/deep_ep/include']
     library_dirs = []

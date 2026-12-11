@@ -1,6 +1,12 @@
 #pragma once
 
+#if defined(DEEPEP_USE_SDK_2V3)
+#include <sail/cooperative_groups.h>
+namespace cg = sail::cooperative_groups;
+#else
 #include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#endif
 
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/math.cuh>
@@ -94,7 +100,7 @@ dispatch_deterministic_prologue_impl(
             rank_count_block_sum += get_other_rank_count_warp_sum(i)[rank_idx];
         rank_count_buffer[sm_idx * kNumScaleupRanks + rank_idx] = rank_count_block_sum;
     }
-    cooperative_groups::this_grid().sync();
+    cg::this_grid().sync();
 
     // Get the prefix sum before the current SM
     for (int rank_idx = lane_idx; rank_idx < kNumScaleupRanks; rank_idx += 32) {

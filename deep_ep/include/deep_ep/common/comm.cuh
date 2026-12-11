@@ -1,6 +1,12 @@
 #pragma once
 
+#if defined(DEEPEP_USE_SDK_2V3)
+#include <sail/cooperative_groups.h>
+namespace cg = sail::cooperative_groups;
+#else
 #include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#endif
 #include <pccl.h>
 #include <pccl_device.h>
 
@@ -146,7 +152,7 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
             pcclGin(pccl_dev_comm, i, PCCL_GIN_RESOURCE_SHARING_CTA).flush(pcclCoopWarp());
         }
         // NOTES: we can not use `kNumSMs` to judge, as maybe only part of the SMs will call this function
-        (gridDim.x > 1) ? cooperative_groups::this_grid().sync() : __syncthreads();
+        (gridDim.x > 1) ? cg::this_grid().sync() : __syncthreads();
     }
 
     if (sm_idx == 0) {
@@ -221,7 +227,7 @@ __forceinline__ __device__ void gpu_barrier(const handle::PCCLGin& gin,
 
     // All the SMs should wait
     if constexpr (kSyncAtStart) {
-        cooperative_groups::this_grid().sync();
+        cg::this_grid().sync();
     } else {
         EP_STATIC_ASSERT(not kFlushStores, "No data to be flushed");
     }
@@ -239,7 +245,7 @@ __forceinline__ __device__ void gpu_barrier(const handle::PCCLGin& gin,
             // We need an extra grid sync, as the scaleout barrier will do a sync after flush, before the barrier
             // NOTES: this is kind of hacky
             if constexpr (kFlushStores)
-                cooperative_groups::this_grid().sync();
+                cg::this_grid().sync();
         } else {
             // The remaining SMs do the scaleout barrier
             scaleout_barrier_wo_local_sync<kNumScaleoutRanks, kNumSMs - 1, kNumThreads, kNumQPs, kNumTimeoutCycles, kTag, kFlushStores>(
@@ -257,7 +263,7 @@ __forceinline__ __device__ void gpu_barrier(const handle::PCCLGin& gin,
 
     // All the SMs should wait
     if constexpr (kSyncAtEnd)
-        cooperative_groups::this_grid().sync();
+        cg::this_grid().sync();
 }
 
 }  // namespace deep_ep::elastic::comm

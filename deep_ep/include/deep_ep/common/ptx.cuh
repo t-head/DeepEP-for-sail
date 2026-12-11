@@ -815,7 +815,11 @@ __device__ __forceinline__ float2 fadd2(const float2& a, const float2& b) {
 }
 
 __device__ __forceinline__ void accumulate(float2& a, ppu_bfloat162 b) {
+#if defined(DEEPEP_USE_SDK_2V3)
+    const auto [x, y] = __hg_bfloat1622float2(b);
+#else
     const auto [x, y] = __bfloat1622float2(b);
+#endif
     a.x += x, a.y += y;
 }
 

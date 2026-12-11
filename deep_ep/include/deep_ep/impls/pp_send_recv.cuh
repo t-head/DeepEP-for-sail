@@ -1,6 +1,12 @@
 #pragma once
 
+#if defined(DEEPEP_USE_SDK_2V3)
+#include <sail/cooperative_groups.h>
+namespace cg = sail::cooperative_groups;
+#else
 #include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#endif
 #include <deep_ep/common/comm.cuh>
 #include <deep_ep/common/layout.cuh>
 #include <deep_ep/common/ptx.cuh>
@@ -144,7 +150,7 @@ pp_send_impl(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t pccl_window,
     }
     __syncwarp();
     copy_gmem_via_smem<kNumSMs, kNumSmemBytes>(x, send_buffer_ptr, num_x_bytes, sm_idx);
-    cooperative_groups::this_grid().sync();
+    cg::this_grid().sync();
 
     // Issue RDMA put
     if (sm_idx == 0 and ptx::elect_one_sync()) {
@@ -206,7 +212,7 @@ pp_recv_impl(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t pccl_window,
     }
     __syncwarp();
     copy_gmem_via_smem<kNumSMs, kNumSmemBytes>(recv_buffer_ptr, x, num_x_bytes, sm_idx);
-    cooperative_groups::this_grid().sync();
+    cg::this_grid().sync();
 
     // TODO: add a comment
     if (sm_idx == 0 and ptx::elect_one_sync()) {

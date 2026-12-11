@@ -355,6 +355,8 @@ public:
 
         for (const auto& path : {library_include_path, sdk_home / "include", sdk_home / "include/hgtx3"})
             flags += fmt::format(" -I{}", path.c_str());
+        if (std::filesystem::is_regular_file(sdk_home / "include/sail/cooperative_groups.h"))
+            flags += " -DDEEPEP_USE_SDK_2V3";
         // NVSHMEM/sailSHMEM include path (required for legacy kernel JIT).
         // NOTE: include path is always applied via `flags` (cheap, harmless).
         // The RDC + device-link piece goes into `rdc_flags` so build() can opt

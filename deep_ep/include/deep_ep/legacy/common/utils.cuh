@@ -569,7 +569,11 @@ __forceinline__ __device__ void calculate_mxfp4_scales(float amax, float& scale,
 }
 
 __forceinline__ __device__ void calculate_mxfp4_scales_bf16(__ppu_bfloat16 amax, __ppu_bfloat16& scale, uint8_t& scale_inv, bool round_scale) {
+#if defined(DEEPEP_USE_SDK_2V3)
+    auto scale_inv_bf16 = amax * __hg_float2bfloat16(kFinfoAmaxInvMXFP4);
+#else
     auto scale_inv_bf16 = amax * __float2bfloat16(kFinfoAmaxInvMXFP4);
+#endif
     auto exp_scale_inv = fast_log2_ceil_bf16(scale_inv_bf16);
     scale = fast_pow2_bf16(-exp_scale_inv);
     scale_inv_bf16 = fast_pow2_bf16(exp_scale_inv);
@@ -791,12 +795,20 @@ __device__ inline int8_t type_cast<int8_t, float>(float val) {
 
 template<>
 __device__ inline ppu_bfloat16 type_cast<ppu_bfloat16, float>(float val) {
+#if defined(DEEPEP_USE_SDK_2V3)
+    return __hg_float2bfloat16(val);
+#else
     return __float2bfloat16(val);
+#endif
 }
 
 template<>
 __device__ inline float type_cast<float, ppu_bfloat16>(ppu_bfloat16 val) {
+#if defined(DEEPEP_USE_SDK_2V3)
+    return __hg_bfloat162float(val);
+#else
     return __bfloat162float(val);
+#endif
 }
 
 } // namespace deep_ep::legacy

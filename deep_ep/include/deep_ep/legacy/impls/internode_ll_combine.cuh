@@ -1562,7 +1562,7 @@ if constexpr (!kSkipCompile) {
         }
         INSPECT(COMBINE_WAIT, false);
         if (recv_grid_sync)
-            cooperative_groups::this_grid().sync();
+            cg::this_grid().sync();
         else
             __syncthreads();
     } else {
@@ -1595,7 +1595,7 @@ if constexpr (!kSkipCompile) {
             }
         }
         INSPECT(COMBINE_WAIT, false);
-        cooperative_groups::this_grid().sync();
+        cg::this_grid().sync();
     }
     INSPECT(COMBINE_SYNC, false);
 

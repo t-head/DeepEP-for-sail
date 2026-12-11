@@ -364,7 +364,11 @@ __device__ __forceinline__ void combine_reduce_tiled_int4_compact(
             auto data = reinterpret_cast<ppu_bfloat162*>(&out[tile]);
             #pragma unroll
             for (int k = 0; k < 4; ++k)
+#if defined(DEEPEP_USE_SDK_2V3)
+                data[k] = __hg_floats2bfloat162_rn(values[tile][2 * k], values[tile][2 * k + 1]);
+#else
                 data[k] = __floats2bfloat162_rn(values[tile][2 * k], values[tile][2 * k + 1]);
+#endif
         } else {
             auto data = reinterpret_cast<dtype_t*>(&out[tile]);
             #pragma unroll

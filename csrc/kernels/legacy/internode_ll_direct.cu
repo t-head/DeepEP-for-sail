@@ -8,7 +8,14 @@
 #include <deep_ep/legacy/common/profiler.cuh>
 #include <deep_ep/legacy/common/backend_traits.cuh>
 #include "backend.cuh"
+
+#if defined(DEEPEP_USE_SDK_2V3)
+#include <sail/cooperative_groups.h>
+namespace cg = sail::cooperative_groups;
+#else
 #include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+#endif
 #include <hggc_fp8.h>
 namespace deep_ep::legacy {
 
@@ -416,7 +423,11 @@ void mxfp4_quantize_phase1(const WaveCtx<int>& c, uint8_t* smem_base,
 
         // bf16-domain amax via __hmax2 / __habs2 (4 pairwise ops on 8 elems).
         __ppu_bfloat162 local_v2[kNumElemsPerRead / 2];
+#if defined(DEEPEP_USE_SDK_2V3)
+        __ppu_bfloat162 amax2 = __hg_float2bfloat162_rn(0.0f);
+#else
         __ppu_bfloat162 amax2 = __float2bfloat162_rn(0.0f);
+#endif
         #pragma unroll
         for (int j = 0; j < kNumElemsPerRead / 2; ++j) {
             local_v2[j] = reinterpret_cast<const __ppu_bfloat162*>(&v_int4)[j];
@@ -441,11 +452,19 @@ void mxfp4_quantize_phase1(const WaveCtx<int>& c, uint8_t* smem_base,
         // Cast 8 bf16 -> 8 fp4 packed into one int.
         int int_value;
         auto fp4x2_values = reinterpret_cast<__hg_fp8_storage_t*>(&int_value);
+#if defined(DEEPEP_USE_SDK_2V3)
+        __ppu_bfloat162 scale2 = __hg_halves2bfloat162(scale, scale);
+#else
         __ppu_bfloat162 scale2 = __halves2bfloat162(scale, scale);
+#endif
         #pragma unroll
         for (int j = 0; j < kNumElemsPerRead / 2; ++j) {
             __ppu_bfloat162 bf16x2 = __hmul2(local_v2[j], scale2);
+#if defined(DEEPEP_USE_SDK_2V3)
+            fp4x2_values[j] = cvt_float2_to_fp4x2(__hg_bfloat1622float2(bf16x2));
+#else
             fp4x2_values[j] = cvt_float2_to_fp4x2(__bfloat1622float2(bf16x2));
+#endif
         }
         c.local_out[i] = int_value;
     }
@@ -812,7 +831,7 @@ dispatch_direct(void* packed_recv_x, void* packed_recv_x_scales,
     INSPECT(DISPATCH_DIRECT_SEND_DATA, false);
     __syncthreads();
     if (thread_id == 0)  __ppu_threadfence_system_uncache();
-    cooperative_groups::this_grid().sync();
+    cg::this_grid().sync();
     INSPECT(DISPATCH_DIRECT_SEND_SYNC, false);
 
     // Notify receiver: all tokens destined for this expert from our rank are ready.

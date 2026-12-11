@@ -147,7 +147,11 @@ __device__ __forceinline__ void quant_process<false, false, true, QUANT_SIZE_GRO
         auto int4_value = __ldg(x_int4 + i);
         // Calculate local amax
         __ppu_bfloat162 local_v2[kNumElemsPerRead / 2];
+#if defined(DEEPEP_USE_SDK_2V3)
+        __ppu_bfloat162 amax2 = __hg_float2bfloat162_rn(0.0f);
+#else
         __ppu_bfloat162 amax2 = __float2bfloat162_rn(0.0f);
+#endif
         __ppu_bfloat16 scale;
         uint8_t scale_inv;
         #pragma unroll
@@ -180,11 +184,19 @@ __device__ __forceinline__ void quant_process<false, false, true, QUANT_SIZE_GRO
         // Cast into send buffer
         int int_value;
         auto fp4x2_values = reinterpret_cast<__hg_fp8_storage_t*>(&int_value);
+#if defined(DEEPEP_USE_SDK_2V3)
+        __ppu_bfloat162 scale2 = __hg_halves2bfloat162(scale, scale);
+#else
         __ppu_bfloat162 scale2 = __halves2bfloat162(scale, scale);
+#endif
         #pragma unroll
         for (int j = 0; j < kNumElemsPerRead / 2; j++) {
             __ppu_bfloat162 bf16x2 =__hmul2(local_v2[j], scale2);
+#if defined(DEEPEP_USE_SDK_2V3)
+            fp4x2_values[j] = cvt_float2_to_fp4x2(__hg_bfloat1622float2(bf16x2));
+#else
             fp4x2_values[j] = cvt_float2_to_fp4x2(__bfloat1622float2(bf16x2));
+#endif
         }
         rdma_x_vec[i] = int_value;
     }
@@ -540,7 +552,7 @@ if constexpr (!kSkipCompile) {
             INSPECT(DISPATCH_SEND_DATA, true);
         }
     }
-    cooperative_groups::this_grid().sync();
+    cg::this_grid().sync();
     INSPECT(DISPATCH_SEND_DATA, true);
 
     // Issue count sends
@@ -584,7 +596,7 @@ if constexpr (!kSkipCompile) {
 
     // For send-and-recv kernels, we need a grid sync for making `packed_recv_count` visible
     // if (phases & LOW_LATENCY_SEND_PHASE)
-    //     cooperative_groups::this_grid().sync();
+    //     cg::this_grid().sync();
     // which is visible through the first grid barrier (or SEND kernel completion).
     INSPECT(DISPATCH_SYNC, false);
 
