@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "6d9f1f949a6712652f5ec2af4e439908dfe5fa64",
+    "input_fingerprint": "3b82633482181542fa99ec73a671a01d5acaef5ffeb748325a7378d399c1ff84",
+    "omitted_patches": [],
+    "pr_number": 8,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "`.github/workflows/checkin.yml` adds a new end-to-end checkin pipeline (build, smoke test, hardware run, reconciliation, commit status), and `.github/xtest/run_deepep_cases.py` plus `.github/xtest/DeepEP_test_suites/...` add CI-supporting test-plan validation/execution artifacts under `.github`; these are CI/CD orchestration changes, not review-policy or communication-kernel contract changes."
+    },
+    "run_number": 43
+  },
+  "pending_run_id": 48794090288,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
