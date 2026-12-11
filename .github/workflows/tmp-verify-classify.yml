@@ -1,0 +1,45 @@
+# Temporary pre-merge verification only; removed before merge.
+name: Temporary classification verification
+run-name: "Verify classify for PR #${{ inputs.pr_number || '16' }}"
+
+on:
+  push:
+    branches: [fix/copilot-classify-parsing]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number
+        required: true
+        type: number
+
+permissions: {}
+
+env:
+  PR_NUMBER: ${{ inputs.pr_number || '16' }}
+  PYTHONUTF8: '1'
+
+jobs:
+  classify:
+    name: Classify changed modules (read-only)
+    if: github.repository == 't-head/DeepEP-for-sail'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      pull-requests: read
+      copilot-requests: write
+    steps:
+      # Default checkout is the dispatched ref, so this runs the branch's scripts.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Classify modules using the review Skill
+        id: classify
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_CLI: ${{ runner.temp }}/copilot/bin/copilot
+        run: python3 .github/scripts/review_automation.py classify
+      - name: Show recommendation
+        env:
+          RECOMMENDATION: ${{ steps.classify.outputs.recommendation }}
+        run: python3 -c "import json,os; print(json.dumps(json.loads(os.environ['RECOMMENDATION']), indent=2, ensure_ascii=False))"
