@@ -374,11 +374,12 @@ def get_device_capabilities():
     device_capability = capabilities[0] * 10 + capabilities[1]
     return device_capability
 
-def get_params():
+def get_params(parser=None):
     default_num_tokens = 128 if "low_latency" in sys.argv[0] else 4096
 
     """ parse command parameters """
-    parser = argparse.ArgumentParser()
+    if parser is None:
+        parser = argparse.ArgumentParser()
     parser.add_argument('--use-fp8', action='store_true', help='use fp8 data type to dispatch; default is false.')
     parser.add_argument('--use-int8', action='store_true', help='use int8 quant data type to dispatch; default is false.')
     parser.add_argument('--use-mxfp4', action="store_true", help='use mxfp4 quant data type to dispatch; default is false.')
