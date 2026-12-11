@@ -90,6 +90,12 @@ git config user.email
 - If an approved message already has a verified author-matching sign-off, preserve it and commit without `-s`. When amending, retain existing authorized sign-offs and co-authors; add a missing author sign-off only after the user confirms the identity and certification.
 - Verify the final author, committer, and message with `git log -1 --format=fuller` before pushing. Check for an author-matching sign-off and no placeholders or unintended duplicate trailers.
 
+## Issue and PR Assignment
+
+Assign new issues and PRs to their authors when you have permission.
+Use a different assignee only when explicitly instructed.
+If you lack permission, leave the item unassigned and report that a maintainer needs to assign it.
+
 ## GitHub Issues and Pull Requests
 
 ### Opening an Issue
