@@ -221,6 +221,7 @@ public:
         int num_ranks;
         int num_warp_groups;
         int num_warps_per_group;
+        int group_width;
         int phases;
         bool zero_copy;
         bool round_scale;
@@ -323,6 +324,7 @@ static void __instantiate_kernel() {{
             (void*)&args.num_ranks,
             (void*)&args.num_warp_groups,
             (void*)&args.num_warps_per_group,
+            (void*)&args.group_width,
             (void*)&args.phases,
             (void*)&args.zero_copy,
             (void*)&args.round_scale,
