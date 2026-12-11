@@ -1,0 +1,31 @@
+{
+  "classification": {
+    "author_id": 335834228,
+    "base_ref": "main",
+    "head_sha": "d41628f30b6b509d7aafe70b3f76973323a00229",
+    "input_fingerprint": "95104fb81c40538449204ff613e5bc63c68851c23808390801e9ae746fe02e39",
+    "omitted_patches": [],
+    "pr_number": 16,
+    "proposal": {
+      "additional_modules": [
+        "v1-direct-ll",
+        "v1-intranode",
+        "v2-deterministic",
+        "v2-pp",
+        "v2-non-hybrid",
+        "v2-hybrid"
+      ],
+      "modules": [
+        "v2-runtime",
+        "v1-low-latency"
+      ],
+      "reason": "Primary v2-runtime: csrc/jit/compiler.hpp and setup.py add DEEPEP_USE_SDK_2V3 detection/defines, and deep_ep/include/deep_ep/common/comm.cuh plus common/ptx.cuh switch cooperative-groups/BF16 intrinsics in shared runtime primitives used across launches. Secondary v1-low-latency: deep_ep/include/deep_ep/legacy/impls/internode_ll_dispatch.cuh, internode_ll_combine.cuh, internode_ll_defs.cuh, and legacy/common/utils.cuh change LL grid-sync namespace and BF16 conversion intrinsics, affecting LL dispatch/combine numeric path compatibility. Additional v1-direct-ll: csrc/kernels/legacy/internode_ll_direct.cu updates direct-LL sync and BF16 ops; v1-intranode: legacy/impls/intranode_combine.cuh BF16 packing API swap; v2-deterministic: impls/dispatch_deterministic_prologue.cuh sync namespace swap; v2-pp: impls/pp_send_recv.cuh grid-sync namespace swap; v2-non-hybrid and v2-hybrid: impls/combine_utils.cuh shared reduce-to-BF16 conversion API changes apply to both modes."
+    },
+    "run_number": 36
+  },
+  "pending_run_id": 48750926025,
+  "reviewers": {
+    "v1-low-latency": 341354203,
+    "v2-runtime": 340521072
+  }
+}
