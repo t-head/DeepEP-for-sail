@@ -589,7 +589,9 @@ public:
             pcclDevCommRequirements_t reqs = PCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
             reqs.ginContextCount = num_allocated_qps;
             reqs.ginExclusiveContexts = true;
-            reqs.ginQueueDepth = 1024 * 4;
+            // The GIN proxy requires the default queue depth.
+            if (props.ginType != PCCL_GIN_TYPE_PROXY)
+                reqs.ginQueueDepth = 1024 * 4;
             reqs.ginSignalCount = num_ranks + 4;
             reqs.ginConnectionType = low_latency_mode ? PCCL_GIN_CONNECTION_FULL : PCCL_GIN_CONNECTION_RAIL;
             // Customized RDMA barrier signals for hybrid (world) + rail barriers.
