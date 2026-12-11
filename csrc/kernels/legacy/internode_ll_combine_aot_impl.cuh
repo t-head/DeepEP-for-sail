@@ -98,8 +98,8 @@ void combine_aot_impl(DEEPEP_LL_COMBINE_AOT_PARAMS) {
         max_supported_experts = kNumMaxLocalExperts * num_ranks;
     } else if (env.combine_token_balanced && !overlap) {
         // Token-balanced combine: control plane (wait/flag) decoupled from data plane.
-        // Use full num_device_sms and blockDim=1024 (32 warps) so Phase 3 (token-parallel
-        // send) and Phase 6 (combine reduce) exploit full SM parallelism. Only the first
+        // Use full num_device_sms and blockDim=1024 (32 warps) so token-parallel sends
+        // and the combine reduction use all SMs. Only the first
         // num_warp_groups warps participate in the wait phase; the rest are pure data warps.
         num_sms = num_device_sms;
         num_warp_groups = ceil_div(num_experts, num_sms);
@@ -134,7 +134,7 @@ void combine_aot_impl(DEEPEP_LL_COMBINE_AOT_PARAMS) {
         num_recv_per_sm = ceil_div(num_combined_tokens, num_sms);
         EP_HOST_ASSERT(num_warp_groups > 0 and num_recv_per_sm >= 0);
         // Token-balanced requires tasks_per_block = ceil(num_experts/num_sms) <= WARP_SIZE
-        // (see Phase 1 smem, sized WARP_SIZE with one lane per task). Check the UNCLAMPED
+        // because each lane reads the layout of one task. Check the UNCLAMPED
         // ceil_div here: num_warp_groups was capped at kNumMaxWarpGroups above, so
         // asserting on it would silently pass whenever tasks_per_block exceeds the cap.
         EP_HOST_ASSERT(ceil_div(num_experts, num_sms) <= WARP_SIZE &&

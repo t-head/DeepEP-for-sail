@@ -1224,54 +1224,90 @@ if constexpr (!kSkipCompile) {
             const int block_num_tasks = max(0, block_task_end - block_task_start);
             assert(block_num_tasks <= WARP_SIZE);
 
-            // Phase 1: Load this block's task counts/offsets into smem (one warp, one lane per task)
             __shared__ int smem_counts[WARP_SIZE];
             __shared__ int smem_offsets[WARP_SIZE];
             __shared__ int smem_prefix[WARP_SIZE + 1];
 
-            if (warp_id == 0 && lane_id < block_num_tasks) {
-                int task_id = block_task_start + lane_id;
-                int le_tmp = task_id % num_local_experts;
-                int dr_tmp = task_id / num_local_experts;
-                auto layout = __ldg(layout_range + le_tmp * num_ranks + dr_tmp);
-                int n_tok, off;
-                unpack2(layout, n_tok, off);
-                smem_counts[lane_id] = n_tok;
-                smem_offsets[lane_id] = off;
+            const int block_warps = num_threads / WARP_SIZE;
+            // Each warp reads the same immutable dispatch layout, one task per lane.
+            // For quantized or cross-node sends, probe only on short batches.
+            // The per-task counts below remain authoritative for skewed routes.
+            const bool probe_layout = (kIcnOnly && !kUse8Bits) || num_combined_tokens < num_sms;
+            int count = 0, layout_offset = 0;
+            if ((warp_id == 0 || probe_layout) && lane_id < block_num_tasks) {
+                const int task = block_task_start + lane_id;
+                const auto layout = __ldg(layout_range + (task % num_local_experts) * num_ranks + task / num_local_experts);
+                unpack2(layout, count, layout_offset);
             }
-            __syncthreads();
-
-            // Phase 2: Prefix sum (single thread)
-            if (thread_id == 0) {
-                smem_prefix[0] = 0;
-                for (int i = 0; i < block_num_tasks; i++)
-                    smem_prefix[i + 1] = smem_prefix[i] + smem_counts[i];
+            // Interleave tasks on warp IDs with a power-of-two pitch. Select
+            // direct assignment only if every task fits in one wave of warps.
+            const int shift = 32 - __clz(static_cast<unsigned>(max(1, block_num_tasks) - 1));
+            const int pitch = 1 << shift;
+            bool small_batch = false;
+            if (probe_layout) {
+                const int available = (block_warps + pitch - 1 - min(lane_id, pitch - 1)) >> shift;
+                small_batch = __all_sync(0xffffffff, count <= available);
             }
-            __syncthreads();
 
-            const int block_total_tokens = smem_prefix[block_num_tasks];
-
-            // Phase 3: Token-parallel data send
-            // Distribute tokens evenly across all warps in the block
-            const int tb_num_warps = num_threads / 32;  // use all warps in block
-            const int tokens_per_warp = (block_total_tokens + tb_num_warps - 1) / tb_num_warps;
-            const int warp_token_start = warp_id * tokens_per_warp;
-            const int warp_token_end = min((warp_id + 1) * tokens_per_warp, block_total_tokens);
-
-            for (int gtok = warp_token_start; gtok < warp_token_end; gtok++) {
-                // Linear scan to find task (max tasks_per_block iterations)
-                int task_local = 0;
-                for (int t = 1; t < block_num_tasks; t++) {
-                    if (smem_prefix[t] <= gtok) task_local = t;
-                    else break;
+            int first, limit, stride;
+            int task_local = 0, offset = 0;
+            if (small_batch) {
+                if constexpr (kUse8Bits && kIcnOnly) {
+                    // Keep one warp per token, in the same task order as the prefix-sum path.
+                    // The existing one-wave test guarantees at most block_warps tokens.
+                    int prefix_end = count;
+                    for (int step = 1; step < WARP_SIZE; step *= 2) {
+                        int prev = __shfl_up_sync(0xffffffff, prefix_end, step);
+                        if (lane_id >= step) prefix_end += prev;
+                    }
+                    unsigned finished = __ballot_sync(0xffffffff, prefix_end <= warp_id);
+                    task_local = min(WARP_SIZE - 1, __popc(finished));
+                    first = warp_id - __shfl_sync(0xffffffff, prefix_end - count, task_local);
+                    limit = __shfl_sync(0xffffffff, count, task_local);
+                    offset = __shfl_sync(0xffffffff, layout_offset, task_local);
+                    stride = block_warps;
+                } else {
+                    task_local = warp_id & (pitch - 1);
+                    first = warp_id >> shift;
+                    limit = __shfl_sync(0xffffffff, count, task_local);
+                    offset = __shfl_sync(0xffffffff, layout_offset, task_local);
+                    stride = block_warps;
                 }
+            } else {
+                if (warp_id == 0 && lane_id < block_num_tasks) {
+                    smem_counts[lane_id] = count;
+                    smem_offsets[lane_id] = layout_offset;
+                }
+                __syncthreads();
 
+                if (thread_id == 0) {
+                    smem_prefix[0] = 0;
+                    for (int i = 0; i < block_num_tasks; i++)
+                        smem_prefix[i + 1] = smem_prefix[i] + smem_counts[i];
+                }
+                __syncthreads();
+
+                const int block_total_tokens = smem_prefix[block_num_tasks];
+                const int tokens_per_warp = (block_total_tokens + block_warps - 1) / block_warps;
+                first = warp_id * tokens_per_warp;
+                limit = min(first + tokens_per_warp, block_total_tokens);
+                stride = 1;
+            }
+
+            for (int index = first; index < limit; index += stride) {
+                int token_in_task = index;
+                if (!small_batch) {
+                    for (int t = task_local + 1; t < block_num_tasks; ++t) {
+                        if (smem_prefix[t] > index) break;
+                        task_local = t;
+                    }
+                    token_in_task -= smem_prefix[task_local];
+                    offset = smem_offsets[task_local];
+                }
                 const int task_id = block_task_start + task_local;
-                const int token_in_task = gtok - smem_prefix[task_local];
                 const int local_expert_idx = task_id % num_local_experts;
                 const int dst_rank = task_id / num_local_experts;
                 const int global_expert_idx = rank * num_local_experts + local_expert_idx;
-                const int offset = smem_offsets[task_local];
                 const int token_idx = offset + token_in_task;
 
                 const auto local_x = static_cast<const int4*>(x) +
@@ -1335,10 +1371,10 @@ if constexpr (!kSkipCompile) {
             }
             INSPECT(COMBINE_SEND_DATA, false);
 
-            // Phase 4: Block-local barrier
+            // Synchronize the block before publishing completion flags.
             __syncthreads();
 
-            // Phase 5: Flag send (first block_num_tasks warps each send 1 flag)
+            // The first block_num_tasks warps each send one completion flag.
             if (warp_id < block_num_tasks && lane_id == 0) {
                 const int task_id = block_task_start + warp_id;
                 const int local_expert_idx_f = task_id % num_local_experts;
