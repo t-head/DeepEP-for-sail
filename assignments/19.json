@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "main",
+    "head_sha": "8447b5fe6e1075c24c954d720d6cfba909b4af5c",
+    "input_fingerprint": "183da80a51aff49a056b7bbea2bc292c8ed251962451485ee1f9b8b2d9275709",
+    "omitted_patches": [],
+    "pr_number": 19,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": "`.github/scripts/copilot_cli.py` and `.github/scripts/review_automation.py` change the review-classification contract handling (event parsing, fenced-JSON acceptance, staged validation errors, retry policy), and `.github/workflows/review-routing.yml` updates PR-number wiring for the review-routing pipeline; these are review-policy/assignment mechanics rather than communication/runtime/provider code."
+    },
+    "run_number": 35
+  },
+  "pending_run_id": 48743161626,
+  "reviewers": {
+    "workflow": 340404662
+  }
+}
