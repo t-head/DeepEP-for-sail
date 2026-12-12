@@ -1,0 +1,857 @@
+name: DeepEP Checkin
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Open PR number for external checkin
+        required: false
+        type: string
+      expected_head_sha:
+        description: Full PR head SHA
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+env:
+  PCCL_ARCHIVE: pccl_hggcrt13_ubuntu2404.tar.gz
+  PCCL_PACKAGE: pccl_hggcrt13_ubuntu2404.zip
+  PCCL_API_ROOT: https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/t-head/pccl
+  SAILSHMEM_ARCHIVE: sailSHMEM_hggcrt13_ubuntu2404.tar.gz
+  SAILSHMEM_PACKAGE: sailSHMEM_hggcrt13_ubuntu2404.zip
+  SAILSHMEM_API_ROOT: https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/t-head/sailshmem
+
+jobs:
+  prepare:
+    name: Prepare checkin inputs
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 20
+    outputs:
+      build_version: ${{ steps.run-metadata.outputs.version }}
+      test_suites_revision: ${{ steps.test-inputs.outputs.revision }}
+      source_repository: ${{ steps.source.outputs.repository }}
+      source_sha: ${{ steps.source.outputs.sha }}
+      pull_request_number: ${{ steps.source.outputs.pull_request_number }}
+      pccl_version: ${{ steps.runtimes.outputs.pccl_version }}
+      pccl_url: ${{ steps.runtimes.outputs.pccl_url }}
+      pccl_sha256: ${{ steps.runtimes.outputs.pccl_sha256 }}
+      sailshmem_version: ${{ steps.runtimes.outputs.sailshmem_version }}
+      sailshmem_url: ${{ steps.runtimes.outputs.sailshmem_url }}
+      sailshmem_sha256: ${{ steps.runtimes.outputs.sailshmem_sha256 }}
+    env:
+      TEST_SUITES_REVISION: b4a798f30e461aa8439025ffa4189a0b4b34165d
+      EXPECTED_CSV_SHA256: c6f1dbd9e5d1a44e3f03bc08901780c842748a66ef7b0ba8edd426e1445f1e4f
+    steps:
+      - name: Resolve checkin source
+        id: source
+        uses: actions/github-script@v7
+        env:
+          PULL_REQUEST_NUMBER: ${{ inputs.pull_request_number }}
+          EXPECTED_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        with:
+          script: |
+            const prNumber = process.env.PULL_REQUEST_NUMBER.trim();
+            const expectedHeadSha = process.env.EXPECTED_HEAD_SHA.trim();
+            if (!prNumber) {
+              if (expectedHeadSha) {
+                throw new Error("expected_head_sha requires pull_request_number");
+              }
+              core.setOutput("repository", `${context.repo.owner}/${context.repo.repo}`);
+              core.setOutput("sha", context.sha);
+              core.setOutput("pull_request_number", "");
+              return;
+            }
+            if (!/^[1-9]\d*$/.test(prNumber) || !/^[0-9a-f]{40}$/.test(expectedHeadSha)) {
+              throw new Error("provide an open PR number and its full lowercase head SHA");
+            }
+            const {data: pr} = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: Number(prNumber),
+            });
+            if (pr.state !== "open" || !pr.head.repo || pr.head.sha !== expectedHeadSha) {
+              throw new Error("PR is not open at the specified head SHA");
+            }
+            core.setOutput("repository", pr.head.repo.full_name);
+            core.setOutput("sha", pr.head.sha);
+            core.setOutput("pull_request_number", prNumber);
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: pr.head.sha,
+              state: "pending",
+              context: "checkin",
+              target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+              description: "Single-node checkin is running",
+            });
+
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.source.outputs.repository }}
+          ref: ${{ steps.source.outputs.sha }}
+          path: DeepEP
+          persist-credentials: false
+
+      - name: Prepare run metadata
+        id: run-metadata
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from datetime import datetime, timedelta, timezone
+
+          stamp = datetime.now(timezone(timedelta(hours=8))).strftime("%Y%m%d%H%M%S")
+          version = f"comm-{stamp}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+          print(f"Build and test version: {version}")
+          PY
+
+      - name: Resolve latest public runtime packages
+        id: runtimes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.request
+
+
+          def get_json(url, allow_missing=False):
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=60) as response:
+                          return json.load(response)
+                  except urllib.error.HTTPError as error:
+                      if allow_missing and error.code == 404:
+                          return None
+                      if attempt == 2:
+                          raise
+                  except urllib.error.URLError:
+                      if attempt == 2:
+                          raise
+                  time.sleep(2 * (attempt + 1))
+              raise RuntimeError(f"could not read {url}")
+
+
+          def resolve_latest(prefix, api_root, package):
+              listing = get_json(api_root.rstrip("/") + "/")
+              versions = sorted({
+                  child["uri"].rsplit("/", 1)[-1]
+                  for child in listing.get("children", [])
+                  if child.get("folder") and re.fullmatch(
+                      r"comm\.main-\d{12}", child["uri"].rsplit("/", 1)[-1]
+                  )
+              }, reverse=True)
+              public_root = api_root.replace("/api/storage/", "/").rstrip("/")
+              for version in versions:
+                  url = f"{public_root}/{version}/{package}"
+                  metadata_url = f"{api_root.rstrip('/')}/{version}/{package}"
+                  metadata = get_json(metadata_url, allow_missing=True)
+                  if metadata is None:
+                      continue
+                  checksum = metadata.get("checksums", {}).get("sha256", "")
+                  if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                      raise RuntimeError(f"missing SHA256 for {url}")
+                  if int(metadata.get("size", 0)) <= 0:
+                      raise RuntimeError(f"empty package at {url}")
+                  if metadata.get("downloadUri") != url:
+                      raise RuntimeError(f"unexpected download URI for {url}")
+                  print(f"{prefix}: {version}, {metadata['size']} bytes, sha256={checksum}")
+                  return {"version": version, "url": url, "sha256": checksum}
+              raise RuntimeError(f"no main-branch package named {package} was found")
+
+
+          selected = {
+              "pccl": resolve_latest("pccl", os.environ["PCCL_API_ROOT"], os.environ["PCCL_PACKAGE"]),
+              "sailshmem": resolve_latest(
+                  "sailshmem", os.environ["SAILSHMEM_API_ROOT"], os.environ["SAILSHMEM_PACKAGE"]
+              ),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for prefix, values in selected.items():
+                  for key, value in values.items():
+                      output.write(f"{prefix}_{key}={value}\n")
+          PY
+
+      - name: Validate native CSV and case commands
+        id: test-inputs
+        run: |
+          set -euo pipefail
+          python3 -S -B DeepEP/.github/xtest/run_deepep_cases.py \
+            --csv DeepEP/.github/xtest/DeepEP_test_suites/csv/perf/perf_890P_CX8_single_node_plan.csv \
+            --suite-root DeepEP/.github/xtest/DeepEP_test_suites/v2 \
+            --expected-cases 2 \
+            --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
+            --deepep-revision "${{ steps.source.outputs.sha }}" \
+            --test-suites-revision "${TEST_SUITES_REVISION}" \
+            --build-version "${{ steps.run-metadata.outputs.version }}" \
+            --validate-only
+          echo "revision=${TEST_SUITES_REVISION}" >> "${GITHUB_OUTPUT}"
+
+  sailshmem:
+    name: Fetch sailSHMEM runtime
+    needs: prepare
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE_URL: ${{ needs.prepare.outputs.sailshmem_url }}
+      PACKAGE_SHA256: ${{ needs.prepare.outputs.sailshmem_sha256 }}
+    steps:
+      - name: Download sailSHMEM runtime
+        run: |
+          set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends curl unzip
+          fi
+          mkdir -p output/sailshmem
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 60 --max-time 1800 \
+            --output "output/sailshmem/${SAILSHMEM_PACKAGE}" \
+            "${PACKAGE_URL}"
+          echo "${PACKAGE_SHA256}  output/sailshmem/${SAILSHMEM_PACKAGE}" | sha256sum -c -
+          unzip -j "output/sailshmem/${SAILSHMEM_PACKAGE}" "${SAILSHMEM_ARCHIVE}" -d output/sailshmem
+          rm "output/sailshmem/${SAILSHMEM_PACKAGE}"
+          test -f "output/sailshmem/${SAILSHMEM_ARCHIVE}"
+
+      - name: Upload sailSHMEM runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-sailshmem-hggcrt13-ubuntu2404
+          path: output/sailshmem
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  pccl:
+    name: Fetch PCCL runtime
+    needs: prepare
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE_URL: ${{ needs.prepare.outputs.pccl_url }}
+      PACKAGE_SHA256: ${{ needs.prepare.outputs.pccl_sha256 }}
+    steps:
+      - name: Download PCCL runtime
+        run: |
+          set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends curl unzip
+          fi
+          mkdir -p output/pccl
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 60 --max-time 1800 \
+            --output "output/pccl/${PCCL_PACKAGE}" \
+            "${PACKAGE_URL}"
+          echo "${PACKAGE_SHA256}  output/pccl/${PCCL_PACKAGE}" | sha256sum -c -
+          unzip -j "output/pccl/${PCCL_PACKAGE}" "${PCCL_ARCHIVE}" -d output/pccl
+          rm "output/pccl/${PCCL_PACKAGE}"
+          test -f "output/pccl/${PCCL_ARCHIVE}"
+
+      - name: Upload PCCL runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  build:
+    name: DeepEP SAIL (Ubuntu 24.04, Python 3.12)
+    needs: [prepare, sailshmem, pccl]
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 360
+    outputs:
+      artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+      source_home: /workspace/source/DeepEP
+      build_output: /workspace/source/output
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      MAX_JOBS: '8'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare.outputs.source_repository }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 0
+          path: DeepEP
+          persist-credentials: false
+
+      - name: Reset output directory
+        run: |
+          set -euo pipefail
+          rm -rf "${GITHUB_WORKSPACE}/output" 2>/dev/null || sudo -n rm -rf "${GITHUB_WORKSPACE}/output"
+          mkdir -p "${GITHUB_WORKSPACE}/output/dist"
+          mkdir -p "${GITHUB_WORKSPACE}/output/sailshmem"
+          mkdir -p "${GITHUB_WORKSPACE}/output/pccl"
+
+      - name: Pull build image
+        run: |
+          set -euo pipefail
+          if docker image inspect "${IMAGE}" > /dev/null 2>&1; then
+            echo "Using preloaded ${IMAGE}"
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if timeout 15m docker pull "${IMAGE}"; then
+              exit 0
+            fi
+            echo "::warning::docker pull failed or timed out (attempt ${attempt}/3)"
+            sleep 30
+          done
+          echo "::error::could not pull ${IMAGE}"
+          exit 1
+
+      - name: Download sailSHMEM runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-sailshmem-hggcrt13-ubuntu2404
+          path: output/sailshmem
+
+      - name: Download PCCL runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
+
+      - name: Build SAIL wheel
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/build-sail.sh" <<'INSIDE'
+          set -euo pipefail
+          trap 'chown -R "${HOST_UID}:${HOST_GID}" /workspace/source 2>/dev/null || true' EXIT
+          cat > /etc/apt/sources.list.d/ubuntu.sources <<'SOURCES'
+          Types: deb
+          URIs: http://archive.ubuntu.com/ubuntu/
+          Suites: noble noble-updates noble-backports
+          Components: main universe restricted multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+          Types: deb
+          URIs: http://security.ubuntu.com/ubuntu/
+          Suites: noble-security
+          Components: main universe restricted multiverse
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          SOURCES
+          export PIP_INDEX_URL="https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple/"
+          apt update -y
+          apt install -y rdma-core libboost-all-dev
+          python -m pip install mkl==2021.1.1 'packaging>=22'
+          export MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi
+          export DISABLE_LLVM_WERROR=1
+          source /usr/local/PPU_SDK/envsetup.sh
+          export SAILSHMEM_DIR=/tmp/deepep-sailshmem
+          mkdir -p "${SAILSHMEM_DIR}"
+          tar -zxf "/workspace/source/output/sailshmem/${SAILSHMEM_ARCHIVE}" -C "${SAILSHMEM_DIR}" --strip-components=1
+          test -f "${SAILSHMEM_DIR}/lib/libsailshmem_host.so"
+          export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+          export PCCL_HOME=/tmp/deepep-pccl
+          mkdir -p "${PCCL_HOME}"
+          tar -zxf "/workspace/source/output/pccl/${PCCL_ARCHIVE}" -C "${PCCL_HOME}" --strip-components=1
+          source "${PCCL_HOME}/envsetup.sh" ""
+          test -f "${PCCL_HOME}/lib/libpccl.so"
+          cd "${source_home}"
+          rm -rf dist
+          python setup.py bdist_wheel
+          python -m pip install --force-reinstall dist/*.whl
+          cp dist/deep_ep-*.whl "${build_output}/dist/"
+          INSIDE
+          docker run --rm \
+            --user root \
+            -v "${GITHUB_WORKSPACE}:/workspace/source" \
+            -v "${RUNNER_TEMP}/build-sail.sh:/tmp/build-sail.sh:ro" \
+            -w /workspace/source \
+            -e source_home \
+            -e build_output \
+            -e MAX_JOBS \
+            -e SAILSHMEM_ARCHIVE \
+            -e PCCL_ARCHIVE \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "${IMAGE}" \
+            bash /tmp/build-sail.sh
+
+      - name: Verify and stage artifact
+        id: artifact
+        run: |
+          set -euo pipefail
+          mapfile -t wheels < <(find "${GITHUB_WORKSPACE}/output/dist" -maxdepth 1 -type f -name 'deep_ep-*.whl' -print)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one DeepEP wheel, found ${#wheels[@]}"
+            find "${GITHUB_WORKSPACE}/output" -maxdepth 2 -type f -print
+            exit 1
+          fi
+          python3 - "${wheels[0]}" <<'PY'
+          import sys
+          import zipfile
+
+          wheel = sys.argv[1]
+          with zipfile.ZipFile(wheel) as archive:
+              bad_member = archive.testzip()
+              if bad_member is not None:
+                  raise SystemExit(f"corrupt wheel member: {bad_member}")
+              names = archive.namelist()
+              if not any(name.startswith("deep_ep/_C") and name.endswith(".so") for name in names):
+                  raise SystemExit("wheel does not contain the compiled deep_ep._C extension")
+              if not any(name.endswith(".dist-info/METADATA") for name in names):
+                  raise SystemExit("wheel does not contain package metadata")
+          PY
+          mkdir -p "${GITHUB_WORKSPACE}/output/artifact"
+          cp "${wheels[0]}" "${GITHUB_WORKSPACE}/output/artifact/"
+          cd "${GITHUB_WORKSPACE}/output/artifact"
+          sha256sum ./*.whl > SHA256SUMS
+          read -r wheel_sha256 _ < SHA256SUMS
+          echo "sha256=${wheel_sha256}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "repository=${GITHUB_REPOSITORY}"
+            echo "commit=${DEEPEP_REVISION}"
+            echo "ref=${GITHUB_REF_NAME}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "version=${{ needs.prepare.outputs.build_version }}"
+            echo "build_mode=sail"
+            echo "image=${IMAGE}"
+            echo "pccl_version=${{ needs.prepare.outputs.pccl_version }}"
+            echo "pccl_zip_sha256=${{ needs.prepare.outputs.pccl_sha256 }}"
+            echo "sailshmem_version=${{ needs.prepare.outputs.sailshmem_version }}"
+            echo "sailshmem_zip_sha256=${{ needs.prepare.outputs.sailshmem_sha256 }}"
+            echo "wheel_sha256=${wheel_sha256}"
+          } > build-info.txt
+          ls -lh
+
+      - name: Upload SAIL wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-sail-ubuntu2404-py312
+          path: output/artifact
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+          overwrite: true
+
+      - name: Write build summary
+        run: |
+          {
+            echo '### DeepEP SAIL artifact'
+            echo
+            echo '- Artifact: `deepep-sail-ubuntu2404-py312`'
+            echo '- Version: `${{ needs.prepare.outputs.build_version }}`'
+            echo '- Commit: `'"${DEEPEP_REVISION}"'`'
+            echo '- Contents: one Python wheel, `SHA256SUMS`, and `build-info.txt`'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  test:
+    name: Test SAIL wheel
+    needs: [prepare, build]
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 30
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+    steps:
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-sail-ubuntu2404-py312
+          path: output/test-artifact
+
+      - name: Download sailSHMEM runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-sailshmem-hggcrt13-ubuntu2404
+          path: output/sailshmem
+
+      - name: Download PCCL runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
+
+      - name: Test built wheel
+        run: |
+          set -euo pipefail
+          cd "${GITHUB_WORKSPACE}/output/test-artifact"
+          sha256sum -c SHA256SUMS
+          grep -Fx "version=${BUILD_VERSION}" build-info.txt
+          mapfile -t wheels < <(find . -maxdepth 1 -type f -name 'deep_ep-*.whl' -print)
+          if [ "${#wheels[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one downloaded DeepEP wheel, found ${#wheels[@]}"
+            exit 1
+          fi
+          cat > "${RUNNER_TEMP}/test-sail.sh" <<'INSIDE'
+          set -euo pipefail
+          source /usr/local/PPU_SDK/envsetup.sh
+          export SAILSHMEM_DIR=/tmp/sailshmem
+          mkdir -p "${SAILSHMEM_DIR}"
+          tar -zxf "/workspace/sailshmem/${SAILSHMEM_ARCHIVE}" -C "${SAILSHMEM_DIR}" --strip-components=1
+          test -f "${SAILSHMEM_DIR}/lib/libsailshmem_host.so"
+          export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+          export PCCL_HOME=/tmp/deepep-pccl
+          mkdir -p "${PCCL_HOME}"
+          tar -zxf "/workspace/pccl/${PCCL_ARCHIVE}" -C "${PCCL_HOME}" --strip-components=1
+          source "${PCCL_HOME}/envsetup.sh" ""
+          test -f "${PCCL_HOME}/lib/libpccl.so"
+          python -m pip install --no-deps --no-index --force-reinstall /workspace/artifact/deep_ep-*.whl
+          cd /tmp
+          python - <<'PY'
+          import deep_ep
+          import deep_ep._C as extension
+
+          assert deep_ep.__version__
+          assert deep_ep.Buffer is not None
+          assert extension.__file__.endswith('.so')
+          print(f'DeepEP {deep_ep.__version__} imported from {deep_ep.__file__}')
+          print(f'Compiled extension: {extension.__file__}')
+          PY
+          INSIDE
+          docker run --rm \
+            --user root \
+            -v "${GITHUB_WORKSPACE}/output/test-artifact:/workspace/artifact:ro" \
+            -v "${GITHUB_WORKSPACE}/output/sailshmem:/workspace/sailshmem:ro" \
+            -v "${GITHUB_WORKSPACE}/output/pccl:/workspace/pccl:ro" \
+            -v "${RUNNER_TEMP}/test-sail.sh:/tmp/test-sail.sh:ro" \
+            -w /tmp \
+            -e SAILSHMEM_ARCHIVE \
+            -e PCCL_ARCHIVE \
+            "${IMAGE}" \
+            bash /tmp/test-sail.sh
+
+  xtest:
+    name: Checkin hardware cases (m890p)
+    needs: [prepare, build, test]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 750
+    defaults:
+      run:
+        shell: bash
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+      TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
+      TEST_CSV: perf_890P_CX8_single_node_plan.csv
+      EXPECTED_CASES: '2'
+      EXPECTED_CSV_SHA256: c6f1dbd9e5d1a44e3f03bc08901780c842748a66ef7b0ba8edd426e1445f1e4f
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      CARDS_PER_NODE: '8'
+      NODE_SELECTOR: board-type=ZW-M890P,nic-type=cx8
+      RESULT_NAS_ROOT: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node
+    steps:
+      - name: Ensure Python is available in the job container
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+          python3 --version
+
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare.outputs.source_repository }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-sail-ubuntu2404-py312
+          path: output/test-artifact
+
+      - name: Download sailSHMEM runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-sailshmem-hggcrt13-ubuntu2404
+          path: output/sailshmem
+
+      - name: Download PCCL runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
+
+      - name: Validate source, wheel and native CSV
+        run: |
+          set -euo pipefail
+          test "$(git -C DeepEP rev-parse HEAD)" = "${DEEPEP_REVISION}"
+          cd output/test-artifact
+          sha256sum -c SHA256SUMS
+          read -r actual_sha256 _ < <(sha256sum ./*.whl)
+          test "${actual_sha256}" = "${EXPECTED_WHEEL_SHA256}"
+          grep -Fx "version=${BUILD_VERSION}" build-info.txt
+          cd "${GITHUB_WORKSPACE}"
+          python3 -S -B DeepEP/.github/xtest/run_deepep_cases.py \
+            --csv 'DeepEP/.github/xtest/DeepEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
+            --suite-root DeepEP/.github/xtest/DeepEP_test_suites/v2 \
+            --expected-cases "${EXPECTED_CASES}" \
+            --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
+            --deepep-revision "${DEEPEP_REVISION}" \
+            --test-suites-revision "${TEST_SUITES_REVISION}" \
+            --build-version "${BUILD_VERSION}" \
+            --wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
+            --validate-only
+
+      - name: Run checkin hardware cases
+        id: hardware
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ env.IMAGE }}
+          nnodes: 0
+          nproc_per_node: ${{ env.CARDS_PER_NODE }}
+          node_selector: ${{ env.NODE_SELECTOR }}
+          namespace: ppu-sched
+          timeout_minutes: 720
+          cleanup_policy: always
+          container_options: |
+            privileged: true
+            host_network: true
+            dns_policy: ClusterFirstWithHostNet
+          host_volumes: /dev/infiniband:/dev/infiniband
+          setup_command: |
+            set -euo pipefail
+            cd "$SOURCE_DIR"
+            git config --global --add safe.directory '*'
+            source /usr/local/PPU_SDK/envsetup.sh
+            export SAILSHMEM_DIR=/tmp/deepep-sailshmem
+            mkdir -p "${SAILSHMEM_DIR}"
+            tar -zxf "$SOURCE_DIR/output/sailshmem/sailSHMEM_hggcrt13_ubuntu2404.tar.gz" -C "${SAILSHMEM_DIR}" --strip-components=1
+            test -f "${SAILSHMEM_DIR}/lib/libsailshmem_host.so"
+            export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+            cd "$SOURCE_DIR"
+            export PCCL_HOME=/tmp/deepep-pccl
+            mkdir -p "${PCCL_HOME}"
+            tar -zxf "$SOURCE_DIR/output/pccl/pccl_hggcrt13_ubuntu2404.tar.gz" -C "${PCCL_HOME}" --strip-components=1
+            source "${PCCL_HOME}/envsetup.sh" ""
+            test -f "${PCCL_HOME}/lib/libpccl.so"
+            export PIP_INDEX_URL=https://art-pub.eng.t-head.cn/artifactory/api/pypi/ptgai-pypi/simple
+            python -m pip install nvtx
+            cd output/test-artifact
+            sha256sum -c SHA256SUMS
+            python -m pip install --no-deps --no-index --force-reinstall ./deep_ep-*.whl
+            cd "$SOURCE_DIR"
+            mkdir -p /home/image
+            if [ -e /home/image/DeepEP ] || [ -L /home/image/DeepEP ]; then
+              test "$(readlink -f /home/image/DeepEP)" = "$(readlink -f "$SOURCE_DIR/DeepEP")"
+            else
+              ln -s "$SOURCE_DIR/DeepEP" /home/image/DeepEP
+            fi
+            test "$(git -C /home/image/DeepEP rev-parse HEAD)" = '${{ needs.prepare.outputs.source_sha }}'
+            export HWLOC_COMPONENTS=-gl
+            export OMPI_MCA_orte_base_help_aggregate=0
+            export OMPI_MCA_orte_keep_fqdn_hostnames=1
+            MPI_INTERFACE=$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route)
+            test -n "$MPI_INTERFACE"
+            export OMPI_MCA_oob_tcp_if_include="$MPI_INTERFACE"
+            export OMPI_MCA_btl_tcp_if_include="$MPI_INTERFACE"
+            export NCCL_SOCKET_IFNAME="$MPI_INTERFACE"
+            export PPU_TEST_UPLOAD=false
+            ulimit -l unlimited
+            ulimit -s 65536
+            if ! command -v ibv_devinfo >/dev/null || ! command -v rdma >/dev/null || ! command -v ip >/dev/null; then
+              export DEBIAN_FRONTEND=noninteractive
+              timeout -k 30s 300s apt-get update
+              timeout -k 30s 600s apt-get install -y --no-install-recommends rdma-core ibverbs-utils iproute2
+            fi
+            ppu-smi icn -s || true
+            ip -4 -o addr show dev "$MPI_INTERFACE"
+            ibv_devinfo
+            rdma link show
+            python -m pip show deep_ep torch nvtx
+
+          command: |
+            set -euo pipefail
+            cd "$SOURCE_DIR"
+            source /usr/local/PPU_SDK/envsetup.sh
+            export SAILSHMEM_DIR=/tmp/deepep-sailshmem
+            export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+            export PCCL_HOME=/tmp/deepep-pccl
+            source "${PCCL_HOME}/envsetup.sh" ""
+            test -f "${PCCL_HOME}/lib/libpccl.so"
+            export HWLOC_COMPONENTS=-gl
+            export OMPI_MCA_orte_base_help_aggregate=0
+            export OMPI_MCA_orte_keep_fqdn_hostnames=1
+            MPI_INTERFACE=$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route)
+            test -n "$MPI_INTERFACE"
+            export OMPI_MCA_oob_tcp_if_include="$MPI_INTERFACE"
+            export OMPI_MCA_btl_tcp_if_include="$MPI_INTERFACE"
+            export NCCL_SOCKET_IFNAME="$MPI_INTERFACE"
+            export PPU_TEST_UPLOAD=false
+            RESULT_ROOT=/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/m890p-single-node/results
+            mkdir -p "$RESULT_ROOT"
+            python3 -S -B DeepEP/.github/xtest/run_deepep_cases.py \
+              --csv 'DeepEP/.github/xtest/DeepEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
+              --suite-root DeepEP/.github/xtest/DeepEP_test_suites/v2 \
+              --output "$RESULT_ROOT" \
+              --expected-cases '${{ env.EXPECTED_CASES }}' \
+              --expected-csv-sha256 '${{ env.EXPECTED_CSV_SHA256 }}' \
+              --case-timeout 3600 \
+              --deepep-revision '${{ needs.prepare.outputs.source_sha }}' \
+              --test-suites-revision '${{ env.TEST_SUITES_REVISION }}' \
+              --build-version '${{ env.BUILD_VERSION }}' \
+              --wheel-sha256 '${{ env.EXPECTED_WHEEL_SHA256 }}'
+
+      - name: Collect checkin results from NAS
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -rf output/xtest-results 2>/dev/null || sudo -n rm -rf output/xtest-results
+          if [ -d "${RESULT_NAS_ROOT}/results" ]; then
+            mkdir -p output
+            cp -a "${RESULT_NAS_ROOT}/results" output/xtest-results
+          else
+            echo "::warning::no hardware result directory was produced at ${RESULT_NAS_ROOT}/results"
+          fi
+
+      - name: Upload checkin results
+        id: result-artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-checkin-m890p-results
+          path: output/xtest-results
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+          overwrite: true
+
+      - name: Clean run-owned NAS results
+        if: always() && steps.result-artifact.outcome == 'success'
+        run: |
+          set -euo pipefail
+          rm -rf "${RESULT_NAS_ROOT}" 2>/dev/null || sudo -n rm -rf "${RESULT_NAS_ROOT}"
+
+  results:
+    name: Reconcile checkin hardware result
+    needs: [prepare, build, xtest]
+    if: always() && needs.prepare.result == 'success' && needs.build.result == 'success'
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 20
+    env:
+      TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
+      TEST_CSV: perf_890P_CX8_single_node_plan.csv
+      EXPECTED_CASES: '2'
+      EXPECTED_CSV_SHA256: c6f1dbd9e5d1a44e3f03bc08901780c842748a66ef7b0ba8edd426e1445f1e4f
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare.outputs.source_repository }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+
+      - name: Download checkin results
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-checkin-m890p-results
+          path: output/xtest-results
+
+      - name: Require all selected hardware cases to pass
+        run: |
+          set -euo pipefail
+          python3 -S -B DeepEP/.github/xtest/run_deepep_cases.py \
+            --csv 'DeepEP/.github/xtest/DeepEP_test_suites/csv/perf/${{ env.TEST_CSV }}' \
+            --suite-root DeepEP/.github/xtest/DeepEP_test_suites/v2 \
+            --output output/xtest-results \
+            --expected-cases "${EXPECTED_CASES}" \
+            --expected-csv-sha256 "${EXPECTED_CSV_SHA256}" \
+            --deepep-revision "${DEEPEP_REVISION}" \
+            --test-suites-revision "${TEST_SUITES_REVISION}" \
+            --build-version "${BUILD_VERSION}" \
+            --wheel-sha256 "${EXPECTED_WHEEL_SHA256}" \
+            --reconcile-only
+
+  checkin:
+    name: checkin
+    needs: [prepare, build, test, xtest, results]
+    if: always()
+    runs-on: x86-ubuntu2404-8-32
+    timeout-minutes: 10
+    steps:
+      - name: Write checkin summary
+        shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          XTEST_RESULT: ${{ needs.xtest.result }}
+          RESULTS_RESULT: ${{ needs.results.result }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import os
+
+          env = os.environ
+          print("### DeepEP checkin\n")
+          print("| item | value |")
+          print("| --- | --- |")
+          print(f"| version | `{env.get('BUILD_VERSION', '')}` |")
+          print(f"| build | {env.get('BUILD_RESULT', '')} |")
+          print(f"| wheel smoke test | {env.get('TEST_RESULT', '')} |")
+          print(f"| 890P CX8 single-node hardware cases | {env.get('XTEST_RESULT', '')} |")
+          print(f"| single-node result reconciliation | {env.get('RESULTS_RESULT', '')} |")
+          PY
+
+      - name: Require all checkin gates
+        env:
+          REQUIRED_RESULTS: ${{ needs.prepare.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.xtest.result }} ${{ needs.results.result }}
+        run: |
+          set -euo pipefail
+          for result in ${REQUIRED_RESULTS}; do
+            if [ "${result}" != success ]; then
+              echo "::error::required job result is ${result}"
+              exit 1
+            fi
+          done
+
+      - name: Report checkin result
+        if: always() && needs.prepare.outputs.pull_request_number != ''
+        uses: actions/github-script@v7
+        env:
+          REQUIRED_RESULTS: ${{ needs.prepare.result }} ${{ needs.build.result }} ${{ needs.test.result }} ${{ needs.xtest.result }} ${{ needs.results.result }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        with:
+          script: |
+            const results = process.env.REQUIRED_RESULTS.trim().split(/\s+/).filter(Boolean);
+            const success = results.length === 5 && results.every((result) => result === "success");
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: process.env.SOURCE_SHA,
+              state: success ? "success" : "failure",
+              context: "checkin",
+              target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
+              description: success ? "SAIL build, wheel smoke and 890P cases passed" : "One or more checkin gates failed",
+            });
