@@ -19,7 +19,6 @@ permissions:
   statuses: write
 
 env:
-  TORCH_VERSION: 2.10.0+v0.3.0.sail2.2.1
   PCCL_ARCHIVE: pccl_hggcrt13_ubuntu2404.tar.gz
   PCCL_PACKAGE: pccl_hggcrt13_ubuntu2404.zip
   PCCL_API_ROOT: https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/t-head/pccl
@@ -289,7 +288,7 @@ jobs:
     outputs:
       artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
     env:
-      IMAGE: download.t-head.cn/docker_release/ppu:sdk2.2.2-hggcrt3-ubuntu24.04-py312-20261210
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
       source_home: /workspace/source/DeepEP
       build_output: /workspace/source/output
       DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
@@ -363,7 +362,7 @@ jobs:
           export PIP_INDEX_URL="https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple/"
           apt update -y
           apt install -y rdma-core libboost-all-dev
-          python -m pip install mkl==2021.1.1 'packaging>=22' "torch==${TORCH_VERSION}"
+          python -m pip install mkl==2021.1.1 'packaging>=22'
           export MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi
           export DISABLE_LLVM_WERROR=1
           source /usr/local/PPU_SDK/envsetup.sh
@@ -393,7 +392,6 @@ jobs:
             -e MAX_JOBS \
             -e SAILSHMEM_ARCHIVE \
             -e PCCL_ARCHIVE \
-            -e TORCH_VERSION \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             "${IMAGE}" \
@@ -474,7 +472,7 @@ jobs:
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 30
     env:
-      IMAGE: download.t-head.cn/docker_release/ppu:sdk2.2.2-hggcrt3-ubuntu24.04-py312-20261210
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
     steps:
       - name: Download built wheel
@@ -519,8 +517,6 @@ jobs:
           tar -zxf "/workspace/pccl/${PCCL_ARCHIVE}" -C "${PCCL_HOME}" --strip-components=1
           source "${PCCL_HOME}/envsetup.sh" ""
           test -f "${PCCL_HOME}/lib/libpccl.so"
-          export PIP_INDEX_URL="https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple/"
-          python -m pip install "torch==${TORCH_VERSION}"
           python -m pip install --no-deps --no-index --force-reinstall /workspace/artifact/deep_ep-*.whl
           cd /tmp
           python - <<'PY'
@@ -543,7 +539,6 @@ jobs:
             -w /tmp \
             -e SAILSHMEM_ARCHIVE \
             -e PCCL_ARCHIVE \
-            -e TORCH_VERSION \
             "${IMAGE}" \
             bash /tmp/test-sail.sh
 
@@ -558,7 +553,7 @@ jobs:
       run:
         shell: bash
     env:
-      IMAGE: download.t-head.cn/docker_release/ppu:sdk2.2.2-hggcrt3-ubuntu24.04-py312-20261210
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
       TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
       TEST_CSV: perf_890P_CX8_single_node_plan.csv
       EXPECTED_CASES: '2'
@@ -658,8 +653,8 @@ jobs:
             tar -zxf "$SOURCE_DIR/output/pccl/pccl_hggcrt13_ubuntu2404.tar.gz" -C "${PCCL_HOME}" --strip-components=1
             source "${PCCL_HOME}/envsetup.sh" ""
             test -f "${PCCL_HOME}/lib/libpccl.so"
-            export PIP_INDEX_URL=https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple/
-            python -m pip install "torch==${{ env.TORCH_VERSION }}" nvtx
+            export PIP_INDEX_URL=https://art-pub.eng.t-head.cn/artifactory/api/pypi/ptgai-pypi/simple
+            python -m pip install nvtx
             cd output/test-artifact
             sha256sum -c SHA256SUMS
             python -m pip install --no-deps --no-index --force-reinstall ./deep_ep-*.whl
