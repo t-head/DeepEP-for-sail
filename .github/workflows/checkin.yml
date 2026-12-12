@@ -19,8 +19,12 @@ permissions:
   statuses: write
 
 env:
+  PCCL_ARCHIVE: pccl_hggcrt13_ubuntu2404.tar.gz
+  PCCL_PACKAGE: pccl_hggcrt13_ubuntu2404.zip
+  PCCL_API_ROOT: https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/t-head/pccl
   SAILSHMEM_ARCHIVE: sailSHMEM_hggcrt13_ubuntu2404.tar.gz
-  SAILSHMEM_URL: https://art-pub.eng.t-head.cn/artifactory/apackage/daily/comm/latest/COMM/comm_internal/sailSHMEM_hggcrt13_ubuntu2404.tar.gz
+  SAILSHMEM_PACKAGE: sailSHMEM_hggcrt13_ubuntu2404.zip
+  SAILSHMEM_API_ROOT: https://download.t-head.cn/artifactory/api/storage/github_generic/nightly/t-head/sailshmem
 
 jobs:
   prepare:
@@ -33,6 +37,12 @@ jobs:
       source_repository: ${{ steps.source.outputs.repository }}
       source_sha: ${{ steps.source.outputs.sha }}
       pull_request_number: ${{ steps.source.outputs.pull_request_number }}
+      pccl_version: ${{ steps.runtimes.outputs.pccl_version }}
+      pccl_url: ${{ steps.runtimes.outputs.pccl_url }}
+      pccl_sha256: ${{ steps.runtimes.outputs.pccl_sha256 }}
+      sailshmem_version: ${{ steps.runtimes.outputs.sailshmem_version }}
+      sailshmem_url: ${{ steps.runtimes.outputs.sailshmem_url }}
+      sailshmem_sha256: ${{ steps.runtimes.outputs.sailshmem_sha256 }}
     env:
       TEST_SUITES_REVISION: b4a798f30e461aa8439025ffa4189a0b4b34165d
       EXPECTED_CSV_SHA256: c6f1dbd9e5d1a44e3f03bc08901780c842748a66ef7b0ba8edd426e1445f1e4f
@@ -103,6 +113,76 @@ jobs:
           print(f"Build and test version: {version}")
           PY
 
+      - name: Resolve latest public runtime packages
+        id: runtimes
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.request
+
+
+          def get_json(url, allow_missing=False):
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url, timeout=60) as response:
+                          return json.load(response)
+                  except urllib.error.HTTPError as error:
+                      if allow_missing and error.code == 404:
+                          return None
+                      if attempt == 2:
+                          raise
+                  except urllib.error.URLError:
+                      if attempt == 2:
+                          raise
+                  time.sleep(2 * (attempt + 1))
+              raise RuntimeError(f"could not read {url}")
+
+
+          def resolve_latest(prefix, api_root, package):
+              listing = get_json(api_root.rstrip("/") + "/")
+              versions = sorted({
+                  child["uri"].rsplit("/", 1)[-1]
+                  for child in listing.get("children", [])
+                  if child.get("folder") and re.fullmatch(
+                      r"comm\.main-\d{12}", child["uri"].rsplit("/", 1)[-1]
+                  )
+              }, reverse=True)
+              public_root = api_root.replace("/api/storage/", "/").rstrip("/")
+              for version in versions:
+                  url = f"{public_root}/{version}/{package}"
+                  metadata_url = f"{api_root.rstrip('/')}/{version}/{package}"
+                  metadata = get_json(metadata_url, allow_missing=True)
+                  if metadata is None:
+                      continue
+                  checksum = metadata.get("checksums", {}).get("sha256", "")
+                  if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                      raise RuntimeError(f"missing SHA256 for {url}")
+                  if int(metadata.get("size", 0)) <= 0:
+                      raise RuntimeError(f"empty package at {url}")
+                  if metadata.get("downloadUri") != url:
+                      raise RuntimeError(f"unexpected download URI for {url}")
+                  print(f"{prefix}: {version}, {metadata['size']} bytes, sha256={checksum}")
+                  return {"version": version, "url": url, "sha256": checksum}
+              raise RuntimeError(f"no main-branch package named {package} was found")
+
+
+          selected = {
+              "pccl": resolve_latest("pccl", os.environ["PCCL_API_ROOT"], os.environ["PCCL_PACKAGE"]),
+              "sailshmem": resolve_latest(
+                  "sailshmem", os.environ["SAILSHMEM_API_ROOT"], os.environ["SAILSHMEM_PACKAGE"]
+              ),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              for prefix, values in selected.items():
+                  for key, value in values.items():
+                      output.write(f"{prefix}_{key}={value}\n")
+          PY
+
       - name: Validate native CSV and case commands
         id: test-inputs
         run: |
@@ -128,19 +208,26 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      PACKAGE_URL: ${{ needs.prepare.outputs.sailshmem_url }}
+      PACKAGE_SHA256: ${{ needs.prepare.outputs.sailshmem_sha256 }}
     steps:
       - name: Download sailSHMEM runtime
         run: |
           set -euo pipefail
-          if ! command -v curl >/dev/null 2>&1; then
+          if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
             apt-get update
-            apt-get install -y --no-install-recommends curl
+            apt-get install -y --no-install-recommends curl unzip
           fi
           mkdir -p output/sailshmem
           curl --fail --silent --show-error --location --retry 3 \
             --connect-timeout 60 --max-time 1800 \
-            --output "output/sailshmem/${SAILSHMEM_ARCHIVE}" \
-            "${SAILSHMEM_URL}"
+            --output "output/sailshmem/${SAILSHMEM_PACKAGE}" \
+            "${PACKAGE_URL}"
+          echo "${PACKAGE_SHA256}  output/sailshmem/${SAILSHMEM_PACKAGE}" | sha256sum -c -
+          unzip -j "output/sailshmem/${SAILSHMEM_PACKAGE}" "${SAILSHMEM_ARCHIVE}" -d output/sailshmem
+          rm "output/sailshmem/${SAILSHMEM_PACKAGE}"
+          test -f "output/sailshmem/${SAILSHMEM_ARCHIVE}"
 
       - name: Upload sailSHMEM runtime
         uses: actions/upload-artifact@v4
@@ -152,15 +239,56 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  pccl:
+    name: Fetch PCCL runtime
+    needs: prepare
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE_URL: ${{ needs.prepare.outputs.pccl_url }}
+      PACKAGE_SHA256: ${{ needs.prepare.outputs.pccl_sha256 }}
+    steps:
+      - name: Download PCCL runtime
+        run: |
+          set -euo pipefail
+          if ! command -v curl >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends curl unzip
+          fi
+          mkdir -p output/pccl
+          curl --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 60 --max-time 1800 \
+            --output "output/pccl/${PCCL_PACKAGE}" \
+            "${PACKAGE_URL}"
+          echo "${PACKAGE_SHA256}  output/pccl/${PCCL_PACKAGE}" | sha256sum -c -
+          unzip -j "output/pccl/${PCCL_PACKAGE}" "${PCCL_ARCHIVE}" -d output/pccl
+          rm "output/pccl/${PCCL_PACKAGE}"
+          test -f "output/pccl/${PCCL_ARCHIVE}"
+
+      - name: Upload PCCL runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
   build:
     name: DeepEP SAIL (Ubuntu 24.04, Python 3.12)
-    needs: [prepare, sailshmem]
+    needs: [prepare, sailshmem, pccl]
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 360
     outputs:
       artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
     env:
-      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+      IMAGE: download.t-head.cn/docker_release/ppu:sdk2.2.2-hggcrt3-ubuntu24.04-py312-20261210
       source_home: /workspace/source/DeepEP
       build_output: /workspace/source/output
       DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
@@ -181,6 +309,7 @@ jobs:
           rm -rf "${GITHUB_WORKSPACE}/output" 2>/dev/null || sudo -n rm -rf "${GITHUB_WORKSPACE}/output"
           mkdir -p "${GITHUB_WORKSPACE}/output/dist"
           mkdir -p "${GITHUB_WORKSPACE}/output/sailshmem"
+          mkdir -p "${GITHUB_WORKSPACE}/output/pccl"
 
       - name: Pull build image
         run: |
@@ -204,6 +333,12 @@ jobs:
         with:
           name: deepep-sailshmem-hggcrt13-ubuntu2404
           path: output/sailshmem
+
+      - name: Download PCCL runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
 
       - name: Build SAIL wheel
         run: |
@@ -236,6 +371,10 @@ jobs:
           tar -zxf "/workspace/source/output/sailshmem/${SAILSHMEM_ARCHIVE}" -C "${SAILSHMEM_DIR}" --strip-components=1
           test -f "${SAILSHMEM_DIR}/lib/libsailshmem_host.so"
           export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+          export PCCL_HOME=/tmp/deepep-pccl
+          mkdir -p "${PCCL_HOME}"
+          tar -zxf "/workspace/source/output/pccl/${PCCL_ARCHIVE}" -C "${PCCL_HOME}" --strip-components=1
+          source "${PCCL_HOME}/envsetup.sh" ""
           test -f "${PCCL_HOME}/lib/libpccl.so"
           cd "${source_home}"
           rm -rf dist
@@ -252,6 +391,7 @@ jobs:
             -e build_output \
             -e MAX_JOBS \
             -e SAILSHMEM_ARCHIVE \
+            -e PCCL_ARCHIVE \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             "${IMAGE}" \
@@ -297,6 +437,10 @@ jobs:
             echo "version=${{ needs.prepare.outputs.build_version }}"
             echo "build_mode=sail"
             echo "image=${IMAGE}"
+            echo "pccl_version=${{ needs.prepare.outputs.pccl_version }}"
+            echo "pccl_zip_sha256=${{ needs.prepare.outputs.pccl_sha256 }}"
+            echo "sailshmem_version=${{ needs.prepare.outputs.sailshmem_version }}"
+            echo "sailshmem_zip_sha256=${{ needs.prepare.outputs.sailshmem_sha256 }}"
             echo "wheel_sha256=${wheel_sha256}"
           } > build-info.txt
           ls -lh
@@ -328,7 +472,7 @@ jobs:
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 30
     env:
-      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+      IMAGE: download.t-head.cn/docker_release/ppu:sdk2.2.2-hggcrt3-ubuntu24.04-py312-20261210
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
     steps:
       - name: Download built wheel
@@ -342,6 +486,12 @@ jobs:
         with:
           name: deepep-sailshmem-hggcrt13-ubuntu2404
           path: output/sailshmem
+
+      - name: Download PCCL runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
 
       - name: Test built wheel
         run: |
@@ -362,6 +512,10 @@ jobs:
           tar -zxf "/workspace/sailshmem/${SAILSHMEM_ARCHIVE}" -C "${SAILSHMEM_DIR}" --strip-components=1
           test -f "${SAILSHMEM_DIR}/lib/libsailshmem_host.so"
           export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+          export PCCL_HOME=/tmp/deepep-pccl
+          mkdir -p "${PCCL_HOME}"
+          tar -zxf "/workspace/pccl/${PCCL_ARCHIVE}" -C "${PCCL_HOME}" --strip-components=1
+          source "${PCCL_HOME}/envsetup.sh" ""
           test -f "${PCCL_HOME}/lib/libpccl.so"
           python -m pip install --no-deps --no-index --force-reinstall /workspace/artifact/deep_ep-*.whl
           cd /tmp
@@ -380,9 +534,11 @@ jobs:
             --user root \
             -v "${GITHUB_WORKSPACE}/output/test-artifact:/workspace/artifact:ro" \
             -v "${GITHUB_WORKSPACE}/output/sailshmem:/workspace/sailshmem:ro" \
+            -v "${GITHUB_WORKSPACE}/output/pccl:/workspace/pccl:ro" \
             -v "${RUNNER_TEMP}/test-sail.sh:/tmp/test-sail.sh:ro" \
             -w /tmp \
             -e SAILSHMEM_ARCHIVE \
+            -e PCCL_ARCHIVE \
             "${IMAGE}" \
             bash /tmp/test-sail.sh
 
@@ -397,7 +553,7 @@ jobs:
       run:
         shell: bash
     env:
-      IMAGE: download.t-head.cn/docker_release/pytorch:2.2.0-2.10.0-ubuntu24.04-hggcrt3-py312-20261005
+      IMAGE: download.t-head.cn/docker_release/ppu:sdk2.2.2-hggcrt3-ubuntu24.04-py312-20261210
       TEST_SUITES_REVISION: ${{ needs.prepare.outputs.test_suites_revision }}
       TEST_CSV: perf_890P_CX8_single_node_plan.csv
       EXPECTED_CASES: '2'
@@ -437,6 +593,12 @@ jobs:
         with:
           name: deepep-sailshmem-hggcrt13-ubuntu2404
           path: output/sailshmem
+
+      - name: Download PCCL runtime
+        uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
 
       - name: Validate source, wheel and native CSV
         run: |
@@ -480,16 +642,16 @@ jobs:
             cd "$SOURCE_DIR"
             git config --global --add safe.directory '*'
             source /usr/local/PPU_SDK/envsetup.sh
-            export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
-            if [ -f "${PPU_HOME}/pccl/envsetup.sh" ]; then
-              source "${PPU_HOME}/pccl/envsetup.sh"
-            fi
             export SAILSHMEM_DIR=/tmp/deepep-sailshmem
             mkdir -p "${SAILSHMEM_DIR}"
             tar -zxf "$SOURCE_DIR/output/sailshmem/sailSHMEM_hggcrt13_ubuntu2404.tar.gz" -C "${SAILSHMEM_DIR}" --strip-components=1
             test -f "${SAILSHMEM_DIR}/lib/libsailshmem_host.so"
             export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
             cd "$SOURCE_DIR"
+            export PCCL_HOME=/tmp/deepep-pccl
+            mkdir -p "${PCCL_HOME}"
+            tar -zxf "$SOURCE_DIR/output/pccl/pccl_hggcrt13_ubuntu2404.tar.gz" -C "${PCCL_HOME}" --strip-components=1
+            source "${PCCL_HOME}/envsetup.sh" ""
             test -f "${PCCL_HOME}/lib/libpccl.so"
             export PIP_INDEX_URL=https://art-pub.eng.t-head.cn/artifactory/api/pypi/ptgai-pypi/simple
             python -m pip install nvtx
@@ -530,12 +692,11 @@ jobs:
             set -euo pipefail
             cd "$SOURCE_DIR"
             source /usr/local/PPU_SDK/envsetup.sh
-            export PCCL_HOME="${PCCL_HOME:-/usr/local/pccl}"
-            if [ -f "${PPU_HOME}/pccl/envsetup.sh" ]; then
-              source "${PPU_HOME}/pccl/envsetup.sh"
-            fi
             export SAILSHMEM_DIR=/tmp/deepep-sailshmem
             export LD_LIBRARY_PATH="${SAILSHMEM_DIR}/lib:${LD_LIBRARY_PATH:-}"
+            export PCCL_HOME=/tmp/deepep-pccl
+            source "${PCCL_HOME}/envsetup.sh" ""
+            test -f "${PCCL_HOME}/lib/libpccl.so"
             export HWLOC_COMPONENTS=-gl
             export OMPI_MCA_orte_base_help_aggregate=0
             export OMPI_MCA_orte_keep_fqdn_hostnames=1
