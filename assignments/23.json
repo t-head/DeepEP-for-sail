@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "7ba676a78346a372af5e02b4a720372bb1303e98",
+    "input_fingerprint": "a7d7a5e78fd3b63a2f934074060196affbe6782f103296ba84bea52693c73495",
+    "omitted_patches": [],
+    "pr_number": 23,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "`.github/workflows/checkin.yml` adds a new end-to-end checkin pipeline (runtime package resolution, wheel build/smoke test, hardware execution, and status reporting), and `.github/xtest/run_deepep_cases.py` plus the new `.github/xtest/DeepEP_test_suites/...` CSV/case files implement CI-side case validation/execution/reconciliation for that workflow. These are CI/CD orchestration and supporting automation changes under `.github`, not communication-runtime/provider contract changes."
+    },
+    "run_number": 46
+  },
+  "pending_run_id": 48974706531,
+  "reviewers": {
+    "ci": 333302477
+  }
+}
