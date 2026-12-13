@@ -2,8 +2,8 @@
   "classification": {
     "author_id": 359605308,
     "base_ref": "main",
-    "head_sha": "7ba676a78346a372af5e02b4a720372bb1303e98",
-    "input_fingerprint": "a7d7a5e78fd3b63a2f934074060196affbe6782f103296ba84bea52693c73495",
+    "head_sha": "e8c93ea0d2630e2b926cd40e0261c693ae043b1b",
+    "input_fingerprint": "7e480c3f9b26111eb9f69c3ee213678d943af75f9190f91db0cfe78cc319c6a6",
     "omitted_patches": [],
     "pr_number": 23,
     "proposal": {
@@ -11,11 +11,11 @@
       "modules": [
         "ci"
       ],
-      "reason": "`.github/workflows/checkin.yml` adds a new end-to-end checkin pipeline (runtime package resolution, wheel build/smoke test, hardware execution, and status reporting), and `.github/xtest/run_deepep_cases.py` plus the new `.github/xtest/DeepEP_test_suites/...` CSV/case files implement CI-side case validation/execution/reconciliation for that workflow. These are CI/CD orchestration and supporting automation changes under `.github`, not communication-runtime/provider contract changes."
+      "reason": "`.github/workflows/checkin.yml` adds a new end-to-end checkin pipeline (runtime package resolution, wheel build/smoke test, hardware execution, reconciliation, and commit-status reporting), making CI/CD orchestration the primary changed behavior. Supporting `.github/xtest/run_deepep_cases.py` plus new `.github/xtest/DeepEP_test_suites/...` CSV/case files implement workflow-only validation/execution/reconcile logic for that checkin path under `.github`, so they stay in CI scope rather than communication/runtime/provider modules."
     },
-    "run_number": 46
+    "run_number": 48
   },
-  "pending_run_id": 48975395785,
+  "pending_run_id": 49060620858,
   "reviewers": {
     "ci": 333302477
   }
