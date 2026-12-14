@@ -1,16 +1,15 @@
 # DeepEP Daily performance CI
 
-`DeepEP Checkin` contains the scheduled Daily path. It reuses the checkin's
-SAIL (Ubuntu 24.04 / Python 3.12) wheel build, public PCCL and sailSHMEM package
-resolution, and wheel import smoke. The PR checkin's two M890P cases and commit
-status are unchanged. Daily profiles test the wheel artifact of the same run,
-not a prebuilt DeepEP wheel from the source test-suite environment.
+[DeepEP Daily](../../workflows/deepep-daily.yml) and the PR checkin are
+independent workflows. Daily uses the same SAIL (Ubuntu 24.04 / Python 3.12)
+wheel recipe, public PCCL and sailSHMEM packages, and wheel import smoke.
+It builds and consumes artifacts in its own run, with no checkin dependency.
 
 The weekday cron is 19:00 (UTC+8). Monday through Thursday use `daily` (378
-cases); Friday uses `full` (484 cases). Run **DeepEP Checkin** with the
-`daily_profile` input to select `daily`, `full`, or `smoke` (one unchanged source
-case per topology on both platforms, including eight nodes). The default
-`checkin` profile keeps the original checkin behavior.
+cases); Friday uses `full` (484 cases). Manually run **DeepEP Daily** with
+`profile` set to `daily`, `full`, or `smoke` (one source case per topology).
+Before the workflow is on the default branch, pushes touching Daily files on
+`ci/deepep-daily` or a `ci/deepep-daily-*` branch run `smoke`.
 
 | Source CSV | Platform | Nodes × cards | Cases |
 | --- | --- | --- | ---: |
@@ -40,6 +39,21 @@ Shards contain up to 64 cases. M890P multi-node shards use same-rack placement;
 wheel on every worker. The master launches each case on every node with the
 scheduler-assigned node rank and waits for all ranks before launching the next
 case. The test uses the worker image's RDMA stack, not the internal suite's
-optional RDMA package upgrade. Public run artifacts record case status, duration
-and source/wheel digests. Raw benchmark and scheduler logs stay on the run's NAS
-path and are not exposed in the public artifact.
+optional RDMA package upgrade.
+
+The selected source plans use `DeepEPDataCollector` to parse and average
+benchmark samples, then hand the result statistics to `ppu.UploadResult`.
+This workflow parses each node's log exactly once after all workers finish a
+case. It pools matching dispatch/combine, transport, and quantization samples
+from the master and all slave nodes before taking the arithmetic mean. A
+metric without samples from any expected node is marked incomplete and is not
+published as an all-node average. Benchmark or performance collection failure
+fails the shard, with the result snapshot retained for diagnostics.
+
+Inside the run's NAS directory, `deepep-daily-results/<group>/summary.json`
+contains uploadable per-case means, units, sample and node counts, statuses,
+and build/definition digests. The runner verifies the NAS report without
+printing or publishing performance data in GitHub Actions. No direct QG/ES
+upload is performed. Raw benchmark logs are private under
+`deepep-daily-raw/<group>/node-XX/`, with node 00 belonging to the master.
+Scheduler logs remain separate and private.

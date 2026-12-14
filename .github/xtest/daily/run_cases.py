@@ -12,6 +12,7 @@ import sys
 import time
 
 from export_cases import PLANS, SCRIPTS
+from performance import collect
 
 ROOT = Path(__file__).resolve().parent
 SELECTORS = {'m890p': 'board-type=ZW-M890P,nic-type=cx8',
@@ -95,7 +96,8 @@ def matrix(profile):
             continue
         count = len(data['cases'])
         if profile == 'smoke':
-            preferred = 'test_internode.py' if nodes in {2, 4} else 'test_intranode.py'
+            preferred = ('test_low_latency.py' if platform == 'oam810e_eic' else
+                         'test_internode.py' if nodes in {2, 4} else 'test_intranode.py')
             candidates = [i for i, case in enumerate(data['cases']) if case['script'] == preferred]
             # Check topology-specific behavior with a small but otherwise unchanged source case.
             def tokens(i):
@@ -154,19 +156,36 @@ def hosts(data):
     return [None, *workers[1:]]
 
 
-def run_group(data, start, end, output):
+def run_group(data, start, end, output, logs):
     if not 0 <= start < end <= len(data['cases']):
         raise ValueError('invalid case shard')
     rendezvous(data, 0)
     destinations = hosts(data)
-    logs = output / 'logs'
-    logs.mkdir(parents=True, exist_ok=False)
+    if output.resolve().is_relative_to(logs.resolve()) or logs.resolve().is_relative_to(output.resolve()):
+        raise ValueError('raw logs and published performance must use separate directory trees')
+    # cluster-run master inherits umask 077 from SSH setup. Only the dedicated
+    # publication tree is traversable by the Actions collector. Raw logs stay private.
+    mask = os.umask(0o022)
+    try:
+        output.mkdir(parents=True, exist_ok=False)
+        logs.mkdir(mode=0o700, parents=True, exist_ok=False)
+        node_dirs = [logs / f'node-{rank:02}' for rank in range(len(destinations))]
+        for directory in node_dirs:
+            directory.mkdir(mode=0o700)
+    finally:
+        os.umask(mask)
+
+    def log_path(rank, index):
+        return node_dirs[rank] / f'{index:03}.log'
+
+    def private_open(path, flags):
+        return os.open(path, flags, 0o600)
 
     def launch(rank, host, index):
         worker = ['python3', '-B', str(Path(__file__).resolve()), 'worker', data['id'],
                   data['definition_sha256'], str(index), str(rank)]
         command = worker if host is None else ['cluster-exec', '--', host, *worker]
-        with (logs / f'{index:03}-rank{rank}.log').open('wb') as log:
+        with open(log_path(rank, index), 'xb', opener=private_open) as log:
             try:
                 return subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=CASE_TIMEOUT + 60).returncode
             except subprocess.TimeoutExpired:
@@ -177,11 +196,13 @@ def run_group(data, start, end, output):
                 return 125
 
     def write_summary():
-        summary = {'schema_version': 1, 'plan': data['id'], 'nodes': data['nodes'], 'cases': results,
+        summary = {'schema_version': 2, 'plan': data['id'], 'suite': data['suite'], 'platform': data['platform'],
+                   'nodes': data['nodes'], 'cards_per_node': data['cards_per_node'], 'cases': results,
                    'definition_sha256': data['definition_sha256'], 'suite_revision': data['source']['revision'],
                    'source_sha': os.environ['DEEPEP_REVISION'], 'wheel_sha256': os.environ['EXPECTED_WHEEL_SHA256']}
         temporary = output / 'summary.tmp'
         temporary.write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
+        temporary.chmod(0o644)
         temporary.replace(output / 'summary.json')
 
     results = []
@@ -193,11 +214,15 @@ def run_group(data, start, end, output):
             # Do not start the next rendezvous until all ranks terminate.
             codes = [task.result() for task in futures]
             case = data['cases'][index]
+            success = not any(codes)
+            performance = collect([log_path(rank, index) for rank in range(len(destinations))],
+                                  case['script'], data['cards_per_node']) if success else {
+                                      'status': 'not_collected', 'metrics': {}, 'missing_metric_nodes': {}}
             results.append({'id': case['id'], 'name': case['name'], 'return_codes': codes,
-                            'duration_seconds': round(time.monotonic() - now, 3)})
+                            'duration_seconds': round(time.monotonic() - now, 3), 'performance': performance})
             write_summary()
-            print(f'{case["name"]}: {"PASS" if not any(codes) else "FAIL"}', flush=True)
-    return int(any(any(case['return_codes']) for case in results))
+            print(f'{case["name"]}: {"PASS" if success else "FAIL"} / performance={performance["status"]}', flush=True)
+    return int(any(any(case['return_codes']) or case['performance']['status'] != 'complete' for case in results))
 
 
 def main():
@@ -213,6 +238,7 @@ def main():
             p.add_argument('start', type=int)
             p.add_argument('end', type=int)
             p.add_argument('output', type=Path)
+            p.add_argument('logs', type=Path)
         else:
             p.add_argument('index', type=int)
             p.add_argument('rank', type=int)
@@ -224,7 +250,7 @@ def main():
     if data['definition_sha256'] != args.digest:
         raise ValueError('case definition does not match the prepared digest')
     if args.command == 'group':
-        return run_group(data, args.start, args.end, args.output)
+        return run_group(data, args.start, args.end, args.output, args.logs)
     return run_worker(data, args.index, args.rank)
 
 

@@ -9,7 +9,24 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from performance import collect
 from run_cases import load, matrix, run_group, run_worker
+
+
+
+def inter_lines(bw):
+    return (f'[tuning] Best dispatch (bf16): SMs 24, NVL chunk 4, RDMA chunk 8, NVL bytes 10, '
+            f'RDMA bytes 20, transmit: 10.20 us, notify: 1.05 us, BW: {bw:.2f} GB/s (RDMA), 42.12 GB/s (NVL)\n'
+            f'[tuning] Best combine: SMs 24, NVL chunk 4, RDMA chunk 8, NVL bytes 10, '
+            f'RDMA bytes 20, transmit: 12.20 us, notify: 2.05 us, BW: {bw:.2f} GB/s (RDMA), 43.32 GB/s (NVL)\n')
+
+
+def ll_lines(rank, bw, quant='dispatch_BF16_combine_BF16', copy=False):
+    prefix = f'[rank {rank:02}] {quant} zero_copy={copy}'
+    return (f'{prefix} Dispatch + combine bandwidth: {bw} GB/s, avg_t=4.90 us, min_t=3.00 us, max_t=6.01 us\n'
+            f'{prefix} Dispatch bandwidth: {bw} GB/s, avg_t=2.00 us | '
+            f'Combine bandwidth: 1.00 GB/s, avg_t=3.00 us, Avg Bw: 4.50 GB/s\n'
+            f'{prefix} Dispatch send/recv time: 3.00 us | Combine send/recv time: 4.00 us\n')
 
 
 class TestDaily(unittest.TestCase):
@@ -38,7 +55,8 @@ class TestDaily(unittest.TestCase):
     def test_all_ranks_complete_before_next_case_and_failure_is_reported(self):
         data = load('eic-nodes2')
         with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / 'results'
+            output = Path(tmp) / 'results' / 'group'
+            logs = Path(tmp) / 'raw' / 'group'
             host_file = Path(tmp) / 'hosts'
             host_file.write_text('node-a\nnode-b\n', encoding='utf-8')
             env = {'RANK': '0', 'WORLD_SIZE': '2', 'NPROC_PER_NODE': '16', 'MASTER_ADDR': 'node-a',
@@ -57,14 +75,60 @@ class TestDaily(unittest.TestCase):
                     if index == 1:
                         self.assertTrue({(0, 0), (0, 1)} <= calls)
                     calls.add((index, rank))
+                stdout.write(inter_lines(20 + 20 * rank).encode())
                 return subprocess.CompletedProcess(argv, 17 if (index, rank) == (0, 1) else 0)
 
             with patch.dict(os.environ, env, clear=True), patch('run_cases.subprocess.run', side_effect=fake_worker):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(run_group(data, 0, 2, output), 1)
+                    mask = os.umask(0o077)
+                    try:
+                        self.assertEqual(run_group(data, 0, 2, output, logs), 1)
+                    finally:
+                        os.umask(mask)
             report = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
             self.assertEqual([row['return_codes'] for row in report['cases']], [[0, 17], [0, 0]])
             self.assertEqual(report['wheel_sha256'], 'b' * 64)
+            self.assertEqual(report['cases'][0]['performance']['status'], 'not_collected')
+            self.assertEqual(report['cases'][1]['performance']['metrics']['inter.dispatch.bf16.rdma_gbps'],
+                             {'mean': 30, 'unit': 'GB/s', 'nodes': 2, 'samples': 2})
+            self.assertEqual([p.name for p in output.iterdir()], ['summary.json'])
+            self.assertTrue((logs / 'node-00' / '001.log').is_file())
+            self.assertTrue((logs / 'node-01' / '001.log').is_file())
+            if os.name == 'posix':
+                self.assertEqual(output.parent.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(output.stat().st_mode & 0o777, 0o755)
+                self.assertEqual((output / 'summary.json').stat().st_mode & 0o777, 0o644)
+                self.assertEqual(logs.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((logs / 'node-01' / '001.log').stat().st_mode & 0o777, 0o600)
+
+    def test_low_latency_averages_samples_and_does_not_mix_quantization_or_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / str(i) for i in range(2)]
+            paths[0].write_text(ll_lines(0, '8') + ll_lines(1, '16') + ll_lines(16, '9000'), encoding='utf-8')
+            fp8 = ll_lines(16, '2.1', 'dispatch_BF16_combine_FP8_128')
+            paths[1].write_text(ll_lines(16, '60') + fp8, encoding='utf-8')
+            perf = collect(paths, 'test_low_latency.py', 16)
+            bf16_key = 'll.dispatch_bf16_combine_bf16.non_zero_copy.dispatch_gbps'
+            fp8_key = 'll.dispatch_bf16_combine_fp8_128.non_zero_copy.dispatch_gbps'
+            self.assertEqual(perf['metrics'][bf16_key], {'mean': 28, 'unit': 'GB/s', 'nodes': 2, 'samples': 3})
+            self.assertEqual(perf['missing_metric_nodes'][fp8_key], [0])
+            self.assertNotIn(fp8_key, perf['metrics'])
+            self.assertEqual(perf['status'], 'incomplete')
+
+    def test_intranode_requires_contribution_from_each_node(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / str(i) for i in range(2)]
+            for path, bw in zip(paths, (100, 140)):
+                path.write_text(f'[tuning] Best dispatch (BF16): SMs 24, NVL chunk 8, {bw}.00 GB/s (NVL)\n'
+                                '[tuning] Best combine: SMs 24, NVL chunk 8: 110.00 GB/s (NVL)\n', encoding='utf-8')
+            perf = collect(paths, 'test_intranode.py', 8)
+            name = 'intra.dispatch.bf16.nvl_gbps'
+            self.assertEqual(perf['metrics'][name]['mean'], 120)
+            self.assertEqual(perf['status'], 'complete')
+            paths[1].write_text('no tuning metrics\n', encoding='utf-8')
+            perf = collect(paths, 'test_intranode.py', 8)
+            self.assertNotIn(name, perf['metrics'])
+            self.assertEqual(perf['missing_metric_nodes'][name], [1])
 
     def test_worker_uses_case_argv_and_transport_mode_without_shell(self):
         data = load('eic-nodes2')
