@@ -1,9 +1,22 @@
 name: DeepEP Checkin
+run-name: >-
+  ${{ (github.event_name == 'schedule' || (inputs.daily_profile != '' && inputs.daily_profile != 'checkin'))
+      && format('DeepEP Daily ({0}) · {1}', inputs.daily_profile || 'scheduled', github.ref_name)
+      || format('DeepEP Checkin · {0}', github.ref_name) }}
 
 on:
   push:
+  schedule:
+    # Beijing time 19:00; Friday also covers the M890P eight-node plan.
+    - cron: '0 11 * * 1-4'
+    - cron: '0 11 * * 5'
   workflow_dispatch:
     inputs:
+      daily_profile:
+        description: Checkin, Daily (through 4 nodes), full (including 8 nodes), or one case per topology
+        type: choice
+        options: [checkin, daily, full, smoke]
+        default: checkin
       pull_request_number:
         description: Open PR number for external checkin
         required: false
@@ -33,6 +46,8 @@ jobs:
     timeout-minutes: 20
     outputs:
       build_version: ${{ steps.run-metadata.outputs.version }}
+      daily_profile: ${{ steps.mode.outputs.daily_profile }}
+      daily_matrix: ${{ steps.daily-inputs.outputs.matrix }}
       test_suites_revision: ${{ steps.test-inputs.outputs.revision }}
       source_repository: ${{ steps.source.outputs.repository }}
       source_sha: ${{ steps.source.outputs.sha }}
@@ -47,6 +62,26 @@ jobs:
       TEST_SUITES_REVISION: b4a798f30e461aa8439025ffa4189a0b4b34165d
       EXPECTED_CSV_SHA256: c6f1dbd9e5d1a44e3f03bc08901780c842748a66ef7b0ba8edd426e1445f1e4f
     steps:
+      - name: Determine test profile
+        id: mode
+        env:
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          PROFILE: ${{ inputs.daily_profile }}
+          PR_NUMBER: ${{ inputs.pull_request_number }}
+          PR_HEAD_SHA: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_SCHEDULE" in
+            '0 11 * * 1-4') PROFILE=daily ;;
+            '0 11 * * 5') PROFILE=full ;;
+          esac
+          case "$PROFILE" in
+            ''|checkin) PROFILE= ;;
+            daily|full|smoke) test -z "$PR_NUMBER$PR_HEAD_SHA" ;;
+            *) exit 2 ;;
+          esac
+          echo "daily_profile=$PROFILE" >> "$GITHUB_OUTPUT"
+
       - name: Resolve checkin source
         id: source
         uses: actions/github-script@v7
@@ -183,7 +218,19 @@ jobs:
                       output.write(f"{prefix}_{key}={value}\n")
           PY
 
+      - name: Validate Daily JSON and select execution groups
+        id: daily-inputs
+        if: steps.mode.outputs.daily_profile != ''
+        env:
+          PROFILE: ${{ steps.mode.outputs.daily_profile }}
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s DeepEP/.github/xtest/daily -p 'test_*.py'
+          matrix=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py matrix "$PROFILE")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
       - name: Validate native CSV and case commands
+        if: steps.mode.outputs.daily_profile == ''
         id: test-inputs
         run: |
           set -euo pipefail
@@ -544,6 +591,7 @@ jobs:
 
   xtest:
     name: Checkin hardware cases (m890p)
+    if: needs.prepare.outputs.daily_profile == ''
     needs: [prepare, build, test]
     runs-on: k8s-runner-group-cpu-thead
     container:
@@ -753,7 +801,7 @@ jobs:
   results:
     name: Reconcile checkin hardware result
     needs: [prepare, build, xtest]
-    if: always() && needs.prepare.result == 'success' && needs.build.result == 'success'
+    if: always() && needs.prepare.outputs.daily_profile == '' && needs.prepare.result == 'success' && needs.build.result == 'success'
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 20
     env:
@@ -797,7 +845,7 @@ jobs:
   checkin:
     name: checkin
     needs: [prepare, build, test, xtest, results]
-    if: always()
+    if: always() && github.event_name != 'schedule' && (inputs.daily_profile == '' || inputs.daily_profile == 'checkin')
     runs-on: x86-ubuntu2404-8-32
     timeout-minutes: 10
     steps:
@@ -855,3 +903,123 @@ jobs:
               target_url: `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`,
               description: success ? "SAIL build, wheel smoke and 890P cases passed" : "One or more checkin gates failed",
             });
+
+  daily-hardware:
+    name: Daily / ${{ matrix.id }} (${{ matrix.count }} cases)
+    needs: [prepare, build, test]
+    if: needs.prepare.outputs.daily_profile != ''
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 1470
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.prepare.outputs.daily_matrix) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      DAILY_GROUP: ${{ matrix.id }}
+      DAILY_PLAN: ${{ matrix.plan }}
+      DAILY_START: ${{ matrix.start }}
+      DAILY_END: ${{ matrix.end }}
+      DAILY_DEFINITION_SHA256: ${{ matrix.definition_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: deepep-sail-ubuntu2404-py312
+          path: output/test-artifact
+      - uses: actions/download-artifact@v4
+        with:
+          name: deepep-sailshmem-hggcrt13-ubuntu2404
+          path: output/sailshmem
+      - uses: actions/download-artifact@v4
+        with:
+          name: deepep-pccl-hggcrt13-ubuntu2404
+          path: output/pccl
+
+      - name: Verify build artifact before allocation
+        working-directory: output/test-artifact
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          read -r sha _ < <(sha256sum ./*.whl)
+          test "$sha" = "$EXPECTED_WHEEL_SHA256"
+          grep -Fxq "commit=$DEEPEP_REVISION" build-info.txt
+
+      - name: Run hardware shard
+        uses: t-head/ci-infra/cluster-run@main
+        with:
+          image: ${{ env.IMAGE }}
+          launch_mode: master
+          nnodes: ${{ matrix.nodes == 1 && '0' || matrix.nodes }}
+          nproc_per_node: ${{ matrix.cards }}
+          node_selector: ${{ matrix.node_selector }}
+          rack_policy: ${{ matrix.rack_policy }}
+          segment_policy: ${{ matrix.segment_policy }}
+          namespace: ppu-sched
+          timeout_minutes: 1440
+          dmesg_policy: never
+          log_dir: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/deepep-daily/${{ matrix.id }}/scheduler
+          container_options: |
+            privileged: true
+            host_network: true
+            dns_policy: ClusterFirstWithHostNet
+          host_volumes: /dev/infiniband:/dev/infiniband
+          setup_command: |
+            source "$SOURCE_DIR/DeepEP/.github/xtest/daily/setup_worker.sh" install
+          command: |
+            set -euo pipefail
+            result_dir="/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/deepep-daily/$DAILY_GROUP/results"
+            python3 -B "$SOURCE_DIR/DeepEP/.github/xtest/daily/run_cases.py" group \
+              "$DAILY_PLAN" "$DAILY_DEFINITION_SHA256" "$DAILY_START" "$DAILY_END" "$result_dir"
+
+      - name: Collect public case status (no raw worker logs)
+        if: always()
+        run: |
+          set -euo pipefail
+          result="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/deepep-daily/$DAILY_GROUP/results/summary.json"
+          install -m 0644 "$result" output/daily-summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deepep-daily-${{ matrix.id }}-results
+          path: output/daily-summary.json
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
+
+  daily-summary:
+    name: Daily result
+    needs: [prepare, build, test, daily-hardware]
+    if: always() && (github.event_name == 'schedule' || inputs.daily_profile == 'daily' || inputs.daily_profile == 'full' || inputs.daily_profile == 'smoke')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      DAILY_PROFILE: ${{ needs.prepare.outputs.daily_profile }}
+      PREPARE: ${{ needs.prepare.result }}
+      BUILD: ${{ needs.build.result }}
+      WHEEL_TEST: ${{ needs.test.result }}
+      HARDWARE: ${{ needs.daily-hardware.result }}
+    steps:
+      - name: Report and require every Daily stage
+        run: |
+          set -euo pipefail
+          {
+            echo '### DeepEP Daily'
+            echo "- Profile: ${DAILY_PROFILE:-unavailable}"
+            echo "- Prepare: $PREPARE"
+            echo "- SAIL wheel build: $BUILD"
+            echo "- Wheel smoke test: $WHEEL_TEST"
+            echo "- Dual-platform hardware matrix: $HARDWARE"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ $PREPARE == success && $BUILD == success && $WHEEL_TEST == success && $HARDWARE == success ]]
