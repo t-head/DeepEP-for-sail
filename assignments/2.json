@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "a46107d637e308de7c324f82b9a4ebb446890abf",
+    "input_fingerprint": "b3490ed695cdd6d28ae9e25fc6650d423c758ab5560a67a5456953aa1555f121",
+    "omitted_patches": [],
+    "pr_number": 2,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-internode"
+      ],
+      "reason": "`tests/legacy/test_internode.py` now adds Best-config replay sampling for internode dispatch/combine (`replay_best`, `best_control_group`, `sample_best`) and new CLI controls that gate this internode tuning/report flow; the new `tests/legacy/port_stats.py` implements bond TX/RX counter collection/reporting used by that same internode test path, so the substantive behavior change is internode-mode validation rather than provider/runtime/CI policy contracts."
+    },
+    "run_number": 52
+  },
+  "pending_run_id": 49113152684,
+  "reviewers": {
+    "v1-internode": 340521072
+  }
+}
