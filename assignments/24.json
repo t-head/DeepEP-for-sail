@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "main",
+    "head_sha": "4caef8a64bafb89bca0b35564e4e122ac0871b36",
+    "input_fingerprint": "66e2713f6b957bff109d0ff6b1b509fb037e5cc105fe41b333465ca1267134eb",
+    "omitted_patches": [],
+    "pr_number": 24,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": "`.github/scripts/maintainer_approval.py` changes Review Gate policy logic (maintainer-author single-approval path, routing-unavailable fallback, and removal of pending-routing hard block), which is review-routing/gate governance behavior owned by `workflow`; `CONTRIBUTING.md` updates the corresponding review-policy documentation."
+    },
+    "run_number": 59
+  },
+  "pending_run_id": 49204543383,
+  "reviewers": {
+    "workflow": 340404662
+  }
+}
