@@ -49,11 +49,16 @@ def current_approvals(pr, reviews):
 
 
 def module_approval(api, pr, modules, members, record, approvals):
-    if record.get('pending_run_id'):
-        return False, 'Invitation update incomplete; retry its routing run', set()
     classification = record['classification']
     if classification is None:
-        return False, 'Waiting for module classification; rerun routing', set()
+        # Routing is advisory: without a saved classification any listed
+        # non-author approval keeps review and merge independent of it.
+        required = members - {pr['user']['id']}
+        if not required:
+            return False, 'No listed module member other than the author remains', set()
+        if required & approvals:
+            return True, 'Routing unavailable: a listed reviewer approved the current commit', set()
+        return False, 'Routing unavailable; awaiting any of ' + ', '.join('@' + api.login(user_id) for user_id in sorted(required)), required
     proposal = routing.validate_classification(classification, pr, modules)
     defaults = routing.default_invitees(proposal['modules'], modules, record['reviewers'], pr['user']['id'])
     history = api.pages(f"/issues/{pr['number']}/timeline")
@@ -67,6 +72,10 @@ def module_approval(api, pr, modules, members, record, approvals):
         return False, 'Invite an affected module Maintainer or Lead Maintainer; only primary/secondary Maintainer authors are exempt', set()
     if len(required) < 2 and not author_is_maintainer:
         return False, 'Invite another listed module member; Reviewer authors are not exempt', set()
+    if author_is_maintainer:
+        if required & approvals:
+            return True, 'Maintainer author: a required reviewer approved the current commit', set()
+        return False, 'Awaiting approval: any of ' + ', '.join('@' + api.login(user_id) for user_id in sorted(required)), required
     missing = required - approvals
     if missing:
         return False, 'Awaiting approval: ' + ', '.join('@' + api.login(user_id) for user_id in sorted(missing)), missing
@@ -132,12 +141,6 @@ def refresh(api, number):
     if not routing.eligible_pr(api, pr):
         return
     sha = pr['head']['sha']
-    status = next((item for item in api.pages(f'/commits/{sha}/statuses') if item['context'] == CHECK), {})
-    if (status.get('state'), status.get('description')) in {
-            ('pending', routing.UPDATE_PENDING), ('error', routing.UPDATE_FAILED)}:
-        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
-            output.write(f'PR #{number}: invitation update incomplete; rerun the linked routing workflow.\n')
-        return
     publish_status(api, sha, 'pending', 'Checking required reviewers approvals')
     try:
         modules, _ = routing.load_config()
