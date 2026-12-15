@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340521072,
+    "base_ref": "main",
+    "head_sha": "ea8d39637dd1ecc9903eb8dbf3c1b5c577e3d5c0",
+    "input_fingerprint": "5477af20ffa9f0c3c241e2e080b8debd0969acac12fe9c9f663a4fd0599d53e7",
+    "omitted_patches": [],
+    "pr_number": 28,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-low-latency"
+      ],
+      "reason": "`deep_ep/include/deep_ep/legacy/impls/internode_ll_dispatch.cuh` is heavily reworked for Legacy low-latency internode dispatch: token-balanced recv scheduling (ballot/prefix), send/recv copy paths, quantization/prefetch flow, and count-notify synchronization semantics. Supporting launcher and geometry changes in `csrc/kernels/legacy/internode_ll_dispatch_aot.cuh`, `internode_ll_dispatch_aot_impl.cuh`, `internode_ll_jit_host.cpp`, and default `DEEPEP_DISPATCH_TOKEN_BALANCED` in `csrc/kernels/legacy/launch.cuh` all tune the same LL dispatch contract rather than a separate module."
+    },
+    "run_number": 75
+  },
+  "pending_run_id": 49537324298,
+  "reviewers": {
+    "v1-low-latency": 341355176
+  }
+}
