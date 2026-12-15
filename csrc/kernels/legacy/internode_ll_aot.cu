@@ -131,11 +131,13 @@ void dispatch_aot(DEEPEP_LL_DISPATCH_AOT_PARAMS) {
     // warp-strided loop costs stack frame and object size unconditionally (see
     // internode_ll_dispatch.cuh).
     //
-    // On PPU this always picks the single-slot object: device_capability < 89 rules out
-    // the halved warp budget, leaving num_warps = g * (32 / g) in 22..32 for
-    // every expert count, so num_topk = 16 fits. The multi-slot object exists
-    // for the halved geometries, where num_warps = g * (16 / g) drops below 16.
-    const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms, device_capability);
+    // Architectures with device_capability < 89 keep the 32-warp budget (num_warps in
+    // 22..32), so num_topk <= 22 always picks the single-slot object. On device_capability >= 89
+    // with the halved 16-warp budget, num_warps = g * (16 / g) can drop below num_topk,
+    // routing to the multi-slot object.
+    const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms,
+                                              device_capability, getKernelEnvCache().dispatch_token_balanced,
+                                              num_topk, num_ranks, is_icn_only(icn_use));
     if (num_topk <= geo.num_warps)
         dispatch_aot_single_slot(DEEPEP_LL_DISPATCH_AOT_ARGS);
     else

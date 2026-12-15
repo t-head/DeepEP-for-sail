@@ -54,7 +54,10 @@ void dispatch_aot_impl(DEEPEP_LL_DISPATCH_AOT_PARAMS) {
     // collapses to 1.
     constexpr int kNumMaxTopK = 32;
 
-    const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms, device_capability);
+    const bool icn_only = is_icn_only(icn_use);
+    const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms,
+                                              device_capability, env.dispatch_token_balanced,
+                                              num_topk, num_ranks, icn_only);
     num_device_sms = geo.num_device_sms;
     const int num_warp_groups = geo.num_warp_groups;
     const int num_warps_per_group = geo.num_warps_per_group;
@@ -62,6 +65,9 @@ void dispatch_aot_impl(DEEPEP_LL_DISPATCH_AOT_PARAMS) {
 
     const auto num_warps = geo.num_warps;
     const auto num_sms = geo.num_sms;
+    EP_HOST_ASSERT(num_warps <= WARP_SIZE);
+    EP_HOST_ASSERT(env.dispatch_token_balanced ? (num_warp_groups <= num_warps)
+                                               : (num_warp_groups <= kNumMaxNamedBarrierGroups));
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     // One warp per top-k slot is only valid when there are enough warps. The
     // runtime dispatcher in internode_ll_aot.cu routes geometries that violate
@@ -92,30 +98,44 @@ void dispatch_aot_impl(DEEPEP_LL_DISPATCH_AOT_PARAMS) {
     config.num_blocks = num_sms;
 
     bool use_quant = use_fp8 or use_int8 or use_ue8m0 or use_mxfp4;
-    bool icn_only = is_icn_only(icn_use);
 
-    // FP8 checks
+    // FP8 / MXFP4 checks
     if (use_ue8m0)
         EP_HOST_ASSERT(use_mxfp4 or round_scale and "UE8M0 SF requires `round_scale=True`");
+    if (use_mxfp4 and not mxfp4_scale_row_major)
+        EP_HOST_ASSERT(use_ue8m0 and "MXFP4 with column-major scales requires use_ue8m0=True");
 
 #define DISPATCH_LAUNCH_BY_DATA_TYPE(BK, hidden, numBlocksPerSm, quantSize, icn_only, dispatchTokenBalanced) \
 do { \
-    if (use_int8) \
-        dispatch_func = dispatch<BK, false, false, true, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
-    else if (use_fp8 and use_ue8m0) \
-        dispatch_func = dispatch<BK, true, true, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
-    else if (use_fp8 and !use_ue8m0) \
-        dispatch_func = dispatch<BK, true, false, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
-    else if (use_mxfp4) { \
-        dispatch_func = dispatch<BK, false, true, false, true, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
-        if (!mxfp4_scale_row_major) \
+    if constexpr (quantSize == QUANT_SIZE_GROUP_32) { \
+        EP_HOST_ASSERT(use_mxfp4); \
+        if (mxfp4_scale_row_major) \
+            dispatch_func = dispatch<BK, false, true, false, true, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+        else \
             dispatch_func = dispatch<BK, false, true, false, true, hidden, quantSize, numBlocksPerSm, icn_only, false, dispatchTokenBalanced, kMultiSlotTopK>; \
-    } else \
-        dispatch_func = dispatch<BK, false, false, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+    } else if constexpr (quantSize == QUANT_SIZE_GROUP_128) { \
+        EP_HOST_ASSERT(use_int8 or use_fp8); \
+        if (use_int8) \
+            dispatch_func = dispatch<BK, false, false, true, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+        else if (use_ue8m0) \
+            dispatch_func = dispatch<BK, true, true, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+        else \
+            dispatch_func = dispatch<BK, true, false, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+    } else { \
+        EP_HOST_ASSERT(not use_mxfp4); \
+        if (use_int8) \
+            dispatch_func = dispatch<BK, false, false, true, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+        else if (use_fp8 and use_ue8m0) \
+            dispatch_func = dispatch<BK, true, true, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+        else if (use_fp8) \
+            dispatch_func = dispatch<BK, true, false, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+        else \
+            dispatch_func = dispatch<BK, false, false, false, false, hidden, quantSize, numBlocksPerSm, icn_only, true, dispatchTokenBalanced, kMultiSlotTopK>; \
+    } \
 } while(false)
 
 #define DISPATCH_LAUNCH_CASE_IMPL(BK, HANDLE, RCOUNT, NCLEAN, hidden, quantSize) { \
-    auto dispatch_func = dispatch<BK, false, false, false, false, hidden, quantSize, kNumBlocksPerSm, true, true, false, kMultiSlotTopK>; \
+    decltype(&dispatch<BK, false, false, false, false, hidden, QUANT_SIZE_CHANNEL, kNumBlocksPerSm, true, true, false, kMultiSlotTopK>) dispatch_func = nullptr; \
     const bool dispatch_token_balanced_enabled = env_cache.dispatch_token_balanced; \
     if (device_capability < 89 && attr[1].value.yieldMultiprocessor == HGAD_YIELD_MULTIPROCESSOR_DISPERSE) { \
         if (icn_only) { \
