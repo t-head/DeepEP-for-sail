@@ -525,20 +525,14 @@ __forceinline__ __device__ int get_lane_id() {
 
 // Full-warp (mask = 0xffffffff) warp sync / ballot primitives.
 // Precondition: all 32 lanes of the warp must be converged at the call site.
-// On HGCC, standard __syncwarp() / __ballot_sync() in large kernels may lower to
-// v.mov.pqchk2s plus a non-inlined <__ppukernel_*> stub (making the kernel non-leaf
-// and inflating stack/VGPR usage). Emitting the full-mask PPU instructions directly
-// keeps the call site inline with zero stubs.
+// Emitting the full-mask PPU instructions directly avoids lowering to
+// v.mov.pqchk2s plus a non-inlined <__ppukernel_*> stub in large kernels
+// (which would make the kernel non-leaf and inflate stack/VGPR usage).
 __device__ __forceinline__ void syncwarp_full() {
-#ifdef __HGGCCC__
     asm volatile("ppu.bar.warp.sync 0xffffffff;" ::: "memory");
-#else
-    __syncwarp();
-#endif
 }
 
 __device__ __forceinline__ uint32_t ballot_sync_full(int pred) {
-#ifdef __HGGCCC__
     uint32_t mask;
     asm volatile("{\n\t"
         ".reg .pred p;\n\t"
@@ -546,37 +540,14 @@ __device__ __forceinline__ uint32_t ballot_sync_full(int pred) {
         "ppu.vote.ballot.sync.b32 %0, p, 0xffffffff;\n\t"
         "}" : "=r"(mask) : "r"(pred));
     return mask;
-#else
-    return __ballot_sync(0xffffffff, pred);
-#endif
 }
 
 // Post-grid.sync() P2P notification store.
-// On PPU (__HGGCCC__), cooperative_groups::this_grid().sync() in RDC/sys-fence builds
-// already emits smem.fence.sys + vmem/smem.wbinv.kp0 on every SM before releasing CTAs,
-// so st_relaxed_sys_global avoids redundant full-cache flushes. On standard CUDA,
-// grid.sync() is device-scope only, so cross-GPU P2P requires st_release_sys_global.
+// cg::this_grid().sync() in RDC/sys-fence builds already emits smem.fence.sys +
+// vmem/smem.wbinv.kp0 on every SM before releasing CTAs, so st_relaxed_sys_global
+// avoids redundant full-cache flushes.
 __device__ __forceinline__ void st_p2p_notify_post_grid_sync(int64_t* ptr, int64_t val) {
-#ifdef __HGGCCC__
     st_relaxed_sys_global(ptr, val);
-#else
-    st_release_sys_global(ptr, val);
-#endif
-}
-
-// Acquire visibility for a non-zero P2P payload after observing its notification via
-// ld_volatile_global. On PPU (__HGGCCC__), subsequent Phase-2 loads use L1-bypassing
-// (.kp2) reads from L2-coherent P2P memory, so no post-poll acquire flush is needed;
-// on standard CUDA, issue ld_acquire_sys_global to pair with st_release_sys_global.
-__device__ __forceinline__ int64_t acquire_p2p_notify_if_needed(
-        const int64_t* ptr, int64_t val, bool has_payload) {
-#ifdef __HGGCCC__
-    (void)ptr;
-    (void)has_payload;
-    return val;
-#else
-    return has_payload ? ld_acquire_sys_global(ptr) : val;
-#endif
 }
 
 constexpr float kFP8Margin = 1e-4;

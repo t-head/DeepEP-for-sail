@@ -67,7 +67,7 @@ namespace deep_ep::legacy {
 
 namespace internode_ll {
 
-// Count of usable PTX named barriers: barrier 0 is reserved for
+// Count of usable named barriers: barrier 0 is reserved for
 // __syncthreads(), leaving ids 1..15 for per-warp-group syncs in non-TB mode.
 constexpr int kNumMaxNamedBarrierGroups = 15;
 
