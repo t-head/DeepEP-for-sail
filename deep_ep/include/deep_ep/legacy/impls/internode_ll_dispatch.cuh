@@ -369,8 +369,9 @@ __device__ __forceinline__ int wait_recv_count(
     const int64_t* count_ptr = rdma_recv_count + local_expert_idx * num_ranks + src_rank;
     int64_t val = 0;
     if constexpr (kIcnOnly) {
+        // Phase-2 payload loads use L1-bypassing (.kp2) reads from L2-coherent
+        // P2P memory, so no post-poll acquire flush is needed.
         while ((val = ld_volatile_global(count_ptr)) == 0);
-        val = acquire_p2p_notify_if_needed(count_ptr, val, val != -1);
     } else {
         const auto src_p2p_ptr = Backend::p2p_ptr(
                 comm_handle, reinterpret_cast<uint64_t>(count_ptr), rank, src_rank);
@@ -381,15 +382,11 @@ __device__ __forceinline__ int wait_recv_count(
         if (val == 0) {
             while ((val = ld_volatile_global(count_ptr)) == 0);
             constexpr int64_t kRdmaZeroCount = (Backend::kind == BackendKind::PcclGin) ? 1 : -1;
-            // Issue acquire only when a remote peer delivered at least one token;
+            // Issue acquire only when a remote RDMA peer delivered at least one token;
             // skips post-poll L1/scalar cache invalidation for zero-token notifications
-            // (and P2P peers on PPU via acquire_p2p_notify_if_needed).
-            if (src_p2p_ptr == 0) {
-                if (val != kRdmaZeroCount)
-                    val = ld_acquire_sys_global(count_ptr);
-            } else {
-                val = acquire_p2p_notify_if_needed(count_ptr, val, val != -1);
-            }
+            // and for L2-coherent P2P peers whose Phase-2 loads bypass L1 (.kp2).
+            if (src_p2p_ptr == 0 and val != kRdmaZeroCount)
+                val = ld_acquire_sys_global(count_ptr);
             if constexpr (Backend::kind == BackendKind::PcclGin) {
                 if (src_p2p_ptr == 0)
                     val = -val;
