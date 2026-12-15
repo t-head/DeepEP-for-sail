@@ -7,7 +7,7 @@
   "cards_per_node": 8,
   "source": {
     "csv": "perf_SHM_nodes2_plan.csv",
-    "revision": "bc89febc1ece6399b83aff76191e791749e7c838"
+    "revision": "cb78d57220aed26397c4fb190b32852c8d62a72e"
   },
   "cases": [
     {"id": "perf-perf_SHM-DeepEP_V1-singlerack-multi_nodes2-629a416698999c5a", "name": "test_ppu_inter_SHM_BTV1P5_experts128_hiddensize6144_MODE1_ranks16_nodes2_tokens16K", "script": "test_internode.py", "args": ["--num-experts", "128", "--hidden-size", "6144", "--num-pernode", "8", "--num-tokens", "16K", "--num-topk", "4"], "env": {"DEEPEP_INTERNODE_TRANSPORT_MODE": "1"}},

@@ -35,9 +35,12 @@ def ll_lines(rank, bw, quant='dispatch_BF16_combine_BF16', copy=False):
 
 class TestDaily(unittest.TestCase):
     def test_all_source_cases_selected_once(self):
-        counts = {'shm-single': 76, 'shm-nodes2': 126, 'shm-nodes4': 130,
-                  'shm-nodes8': 106, 'eic-nodes2': 46}
-        for profile, total in [('daily', 378), ('full', 484), ('smoke', 5)]:
+        counts = {'shm-single': 76, 'shm-nodes2': 126, 'shm-nodes4': 130, 'shm-nodes8': 106,
+                  'shm-multi2rack-nodes4': 54, 'shm-v2-single': 44, 'shm-v2-nodes2': 52,
+                  'shm-v2-nodes4': 40, 'shm-v2-nodes8': 40, 'shm-v2-multi2rack-nodes4': 15,
+                  'shm-v2-sm-single': 40, 'shm-v2-sm-nodes2': 40, 'shm-v2-sm-nodes4': 40,
+                  'shm-v2-sm-nodes8': 40, 'shm-v2-sm-multi2rack-nodes4': 15, 'eic-nodes2': 46}
+        for profile, total in [('daily', 634), ('full', 904), ('smoke', 5)]:
             with self.subTest(profile=profile):
                 groups = matrix(profile)['include']
                 self.assertEqual(sum(g['count'] for g in groups), total)
@@ -45,23 +48,30 @@ class TestDaily(unittest.TestCase):
                     selection = [g for g in groups if g['plan'] == plan]
                     indices = [i for g in selection for i in range(g['start'], g['end'])]
                     if profile == 'smoke':
-                        self.assertEqual(len(indices), 1)
-                        self.assertIn(indices[0], range(count))
-                    elif profile == 'daily' and plan == 'shm-nodes8':
+                        if 'v2' in plan or 'multi2rack' in plan:
+                            self.assertEqual(indices, [])
+                        else:
+                            self.assertEqual(len(indices), 1)
+                            self.assertIn(indices[0], range(count))
+                    elif profile == 'daily' and (plan.endswith('nodes8') or 'multi2rack' in plan):
                         self.assertEqual(indices, [])
                     else:
                         self.assertEqual(indices, list(range(count)))
                     for group in selection:
                         self.assertLessEqual(group['count'], 64)
                         self.assertEqual(group['segment_policy'], 'same' if plan.startswith('eic-') else '')
-                        self.assertEqual(group['rack_policy'], 'same' if group['nodes'] > 1 and plan.startswith('shm-') else '')
+                        if 'multi2rack' in plan:
+                            self.assertEqual((group['nodes'], group['rack_policy'], group['rack_count']), (4, 'spread', '2'))
+                        else:
+                            self.assertEqual(group['rack_count'], '')
+                            self.assertEqual(group['rack_policy'], '' if plan.startswith('eic-') else 'same')
 
     def test_selection_matches_full_matrix_and_stage_is_immutable(self):
         expected = matrix('full')
         args = ('full', '123', 'a' * 40, 'b' * 64, json.dumps(expected))
         value = selection(*args)
         self.assertEqual(value, selection(*args))
-        self.assertEqual(sum(g['case_count'] for g in value['groups']), 484)
+        self.assertEqual(sum(g['case_count'] for g in value['groups']), 904)
         for row, group in zip(expected['include'], value['groups']):
             self.assertEqual(group, group_selection(row['id'], load(row['plan']), row['start'], row['end']))
         with self.assertRaisesRegex(ValueError, 'prepared matrix'):
@@ -171,6 +181,38 @@ class TestDaily(unittest.TestCase):
             self.assertEqual(perf['missing_metric_nodes'][fp8_key], [0])
             self.assertNotIn(fp8_key, perf['metrics'])
             self.assertEqual(perf['status'], 'incomplete')
+
+    def test_elastic_aggregates_matching_modes_and_uses_process_rank_for_pp(self):
+        mode = (' > Testing with do_handle_copy=False, expert_alignment=128, use_fp8_dispatch=True, num_bias=0, '
+                'with_previous_event=False, async_with_compute_stream=False, allocate_on_comm_stream=True ...\n')
+        ep = (' * EP: {rank}/16 | dispatch: {bw} GB/s (SO), 30 GB/s (SU), 3 us, 100 bytes | copy: 5 GB/s, 1 us\n')
+        pp = '> EP: {rank}/2 | hide=0, concurrent=1 | send: {bw} us, 41 GB/s | recv: 2 us, 42 GB/s\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f'node-{i}.log' for i in range(2)]
+            for i, path in enumerate(paths):
+                path.write_text(mode + ep.format(rank=i * 8, bw=10 * (i + 1)), encoding='utf-8')
+            result = collect(paths, 'test_ep.py', 8)
+            key = 'v2.ep.false_128_true_0_false_false_true.dispatch.so_gbps'
+            self.assertEqual(result['metrics'][key], {'mean': 15, 'unit': 'GB/s', 'samples': 2, 'nodes': 2})
+            paths[1].write_text(mode + ep.format(rank=0, bw=99), encoding='utf-8')
+            self.assertEqual(collect(paths, 'test_ep.py', 8)['missing_metric_nodes'][key], [1])
+            for i, path in enumerate(paths):
+                path.write_text(pp.format(rank=i, bw=i + 3), encoding='utf-8')
+            key = 'v2.pp.hide0_concurrent1.send_us'
+            self.assertEqual(collect(paths, 'test_pp.py', 1)['metrics'][key]['mean'], 3.5)
+
+    def test_elastic_microbenchmark_log_formats(self):
+        formats = {'test_barrier.py': (' > EP: 0/8, barrier time: 4.5 us', 'v2.barrier.latency_us'),
+                   'test_engram.py': (' > Rank 0/8 | issue: 2 us, wait: 1 us, 50 GB/s', 'v2.engram.bandwidth_gbps'),
+                   'test_agrs.py': (' > Rank: 0/8 | 8 x 4 KB | avg: 3 us, 40 GB/s (inplace=0, batched=1)',
+                                    'v2.agrs.size8x4kb_inplace0_batched1.bandwidth_gbps')}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'node-0.log'
+            for script, (line, name) in formats.items():
+                path.write_text(line, encoding='utf-8')
+                result = collect([path], script, 8)
+                self.assertEqual(result['status'], 'complete')
+                self.assertIn(name, result['metrics'])
 
     def test_intranode_requires_contribution_from_each_node(self):
         with tempfile.TemporaryDirectory() as tmp:

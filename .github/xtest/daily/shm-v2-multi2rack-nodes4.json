@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "shm-v2-multi2rack-nodes4",
+  "suite": "perf_SHM_V2_multi2rack_nodes4_suite",
+  "platform": "m890p",
+  "nodes": 4,
+  "cards_per_node": 8,
+  "source": {
+    "csv": "perf_SHM_V2_multi2rack_nodes4_plan.csv",
+    "revision": "cb78d57220aed26397c4fb190b32852c8d62a72e"
+  },
+  "cases": [
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-9070cd3c85ae95ad", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts128_hiddensize6144_topk4_ranks32_nodes4_tokens16384", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "6144", "--num-experts", "128", "--num-tokens", "16384", "--num-topk", "4"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-8042e1dd0194c4ab", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts128_hiddensize6144_topk4_ranks32_nodes4_tokens4096", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "6144", "--num-experts", "128", "--num-tokens", "4096", "--num-topk", "4"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-8a3b6ff9b1a054ba", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts128_hiddensize6144_topk4_ranks32_nodes4_tokens8192", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "6144", "--num-experts", "128", "--num-tokens", "8192", "--num-topk", "4"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-529208607e7b7be5", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts256_hiddensize6144_topk8_ranks32_nodes4_tokens16384", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "6144", "--num-experts", "256", "--num-tokens", "16384", "--num-topk", "8"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-2afac6ac6a588636", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts256_hiddensize6144_topk8_ranks32_nodes4_tokens4096", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "6144", "--num-experts", "256", "--num-tokens", "4096", "--num-topk", "8"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-18ee8dfdea7912c3", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts256_hiddensize6144_topk8_ranks32_nodes4_tokens8192", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "6144", "--num-experts", "256", "--num-tokens", "8192", "--num-topk", "8"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-2e0998d5aaca3628", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts384_hiddensize7168_topk6_ranks32_nodes4_tokens16384", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "7168", "--num-experts", "384", "--num-tokens", "16384", "--num-topk", "6"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-ba088a23eba32b62", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts384_hiddensize7168_topk6_ranks32_nodes4_tokens4096", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "7168", "--num-experts", "384", "--num-tokens", "4096", "--num-topk", "6"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-af0cb017ced493f4", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts384_hiddensize7168_topk6_ranks32_nodes4_tokens8192", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "7168", "--num-experts", "384", "--num-tokens", "8192", "--num-topk", "6"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-f6be8856487a0ca7", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts512_hiddensize8192_topk10_ranks32_nodes4_tokens16384", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "8192", "--num-experts", "512", "--num-tokens", "16384", "--num-topk", "10"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-7ce71c66eb7d9bd0", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts512_hiddensize8192_topk10_ranks32_nodes4_tokens4096", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "8192", "--num-experts", "512", "--num-tokens", "4096", "--num-topk", "10"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-e8f7366172eb7f5b", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts512_hiddensize8192_topk10_ranks32_nodes4_tokens8192", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "8192", "--num-experts", "512", "--num-tokens", "8192", "--num-topk", "10"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-99c44bad68f98c04", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts896_hiddensize3584_topk16_ranks32_nodes4_tokens16384", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "3584", "--num-experts", "896", "--num-tokens", "16384", "--num-topk", "16"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-18574857c7e0e228", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts896_hiddensize3584_topk16_ranks32_nodes4_tokens4096", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "3584", "--num-experts", "896", "--num-tokens", "4096", "--num-topk", "16"], "env": {}},
+    {"id": "perf-perf_SHM-DeepEP_V2-multi2rack-nodes4-6202db873699a193", "name": "test_ppu_V2_elastic_ep_hybrid_SHM_rack2_BTV1P5_experts896_hiddensize3584_topk16_ranks32_nodes4_tokens8192", "script": "test_ep.py", "args": ["--num-processes", "8", "--hidden", "3584", "--num-experts", "896", "--num-tokens", "8192", "--num-topk", "16"], "env": {}}
+  ]
+}

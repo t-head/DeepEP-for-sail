@@ -5,28 +5,39 @@ independent workflows. Daily uses the same SAIL (Ubuntu 24.04 / Python 3.12)
 wheel recipe, public PCCL and sailSHMEM packages, and wheel import smoke.
 It builds and consumes artifacts in its own run, with no checkin dependency.
 
-The weekday cron is 19:00 (UTC+8). Monday through Thursday use `daily` (378
-cases); Friday uses `full` (484 cases). Manually run **DeepEP Daily** with
+The weekday cron is 19:00 (UTC+8). Monday through Thursday use `daily` (634
+cases); Friday uses `full` (904 cases). Manually run **DeepEP Daily** with
 `profile` set to `daily`, `full`, or `smoke` (one source case per topology).
 Before the workflow is on the default branch, pushes touching Daily files on
 `ci/deepep-daily` or a `ci/deepep-daily-*` branch run `smoke`. To explicitly
 validate `full` before the workflow is dispatchable on `main`, push a Daily
 change on `ci/deepep-daily` with `[deepep-full]` in the tip commit message.
 
-| Source CSV | Platform | Nodes × cards | Cases |
-| --- | --- | --- | ---: |
-| `perf_SHM_single_node_plan.csv` | M890P CX8 | 1 × 8 | 76 |
-| `perf_SHM_nodes2_plan.csv` | M890P CX8 | 2 × 8 | 126 |
-| `perf_SHM_nodes4_plan.csv` | M890P CX8 | 4 × 8 | 130 |
-| `perf_SHM_nodes8_plan.csv` | M890P CX8 | 8 × 8 | 106 |
-| `perf_EIC_nodes2_plan.csv` | OAM-810E EIC | 2 × 16 | 46 |
+| Source CSV (`csv/perf`) | Nodes × cards | Placement | Cases |
+| --- | ---: | --- | ---: |
+| `perf_EIC_nodes2_plan.csv` | 2 × 16 | EIC: same segment | 46 |
+| `perf_SHM_multi2rack_nodes4_plan.csv` | 4 × 8 | spread across 2 racks | 54 |
+| `perf_SHM_nodes2_plan.csv` | 2 × 8 | same rack | 126 |
+| `perf_SHM_nodes4_plan.csv` | 4 × 8 | same rack | 130 |
+| `perf_SHM_nodes8_plan.csv` | 8 × 8 | same rack | 106 |
+| `perf_SHM_single_node_plan.csv` | 1 × 8 | same rack | 76 |
+| `perf_SHM_V2_multi2rack_nodes4_plan.csv` | 4 × 8 | spread across 2 racks | 15 |
+| `perf_SHM_V2_nodes2_plan.csv` | 2 × 8 | same rack | 52 |
+| `perf_SHM_V2_nodes4_plan.csv` | 4 × 8 | same rack | 40 |
+| `perf_SHM_V2_nodes8_plan.csv` | 8 × 8 | same rack | 40 |
+| `perf_SHM_V2_single_node_plan.csv` | 1 × 8 | same rack | 44 |
+| `perf_SHM_V2_sm_multi2rack_nodes4_plan.csv` | 4 × 8 | spread across 2 racks | 15 |
+| `perf_SHM_V2_sm_nodes2_plan.csv` | 2 × 8 | same rack | 40 |
+| `perf_SHM_V2_sm_nodes4_plan.csv` | 4 × 8 | same rack | 40 |
+| `perf_SHM_V2_sm_nodes8_plan.csv` | 8 × 8 | same rack | 40 |
+| `perf_SHM_V2_sm_single_node_plan.csv` | 1 × 8 | same rack | 40 |
 
-The five JSON definitions record the input CSV name and source revision. The
+The sixteen JSON definitions record the input CSV name and source revision. The
 export resolves each CSV's `xtest case` reference using Python AST literals;
 it does not import the source test project. It translates the source runner's
 `--MODE` marker into `DEEPEP_INTERNODE_TRANSPORT_MODE`, keeps the per-case
 `DEEPEP_NUM_MAX_ICN_PEERS` overrides, and maps the test entry points to
-`tests/legacy`. The Actions workflow needs neither the source repository nor
+`tests/legacy` or `tests/elastic`. The Actions workflow needs neither the source repository nor
 xtest. To regenerate or compare against the source checkout:
 
 ```sh
@@ -36,8 +47,9 @@ python3 -B .github/xtest/daily/run_cases.py matrix full
 python3 -B -m unittest discover -s .github/xtest/daily -p 'test_*.py'
 ```
 
-Shards contain up to 64 cases. M890P multi-node shards use same-rack placement;
-810E EIC shards stay in the same ICN segment. `cluster-run` installs the tested
+Shards contain up to 64 cases. In-rack SHM shards use `same`; only the three
+4-node `multi2rack` plans are selected, with `spread` and `rack_count: 2`, in
+`full` only. 810E EIC shards stay in the same ICN segment. `cluster-run` installs the tested
 wheel on every worker. The master launches each case on every node with the
 scheduler-assigned node rank and waits for all ranks before launching the next
 case. The test uses the worker image's RDMA stack, not the internal suite's

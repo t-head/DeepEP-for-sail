@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from export_cases import PLANS, SCRIPTS
+from export_cases import ELASTIC, PLANS, SCRIPTS, processes_per_node
 from performance import collect
 
 ROOT = Path(__file__).resolve().parent
@@ -22,7 +22,7 @@ TOPOLOGY = {'m890p': 'ICN64_890P_CX8', 'oam810e_eic': '810E_EIC'}
 SELECTORS = {'m890p': 'board-type=ZW-M890P,nic-type=cx8',
              'oam810e_eic': 'board-type=OAM-810E,nic-type=eic'}
 NUMERIC = {'--num-pernode', '--num-tokens', '--num-experts', '--num-topk', '--hidden-size', '--ll-with-icn'}
-FLAGS = {'--allow-mnnvl', '--daily', '--without-barrier'}
+FLAGS = {'--allow-mnnvl', '--daily', '--without-barrier', '--cross-rack'}
 BASE_ENV = {'NCCL_DEBUG_SUBSYS': 'INIT,PROFILE', 'NCCL_DEBUG': 'TRACE', 'NCCL_COMM_BLOCKING': '1',
             'PCCL_STATE_MONITOR_LEVEL': '2', 'PCCL_STATE_MONITOR_TIMEOUT_MS': '300000',
             'PPU_TEST_UPLOAD': 'false'}
@@ -32,22 +32,35 @@ CASE_TIMEOUT = 1800
 SHARD_SIZE = 64
 
 
-def case_options(args):
+ELASTIC_OPTIONS = {'test_ep.py': {'--num-processes', '--hidden', '--num-experts', '--num-topk', '--num-tokens',
+                                '--prefer-overlap-with-compute', '--num-sms'},
+                   'test_pp.py': {'--num-processes', '--hidden', '--num-tokens'},
+                   'test_engram.py': {'--num-processes', '--num-tokens'},
+                   'test_agrs.py': {'--num-processes'}, 'test_barrier.py': {'--num-processes'}}
+SMOKE_PLANS = {'shm-single', 'shm-nodes2', 'shm-nodes4', 'shm-nodes8', 'eic-nodes2'}
+
+
+def case_options(args, script=None):
+    elastic = script in ELASTIC
+    numeric = ELASTIC_OPTIONS[script] if elastic else NUMERIC
+    flags = set() if elastic else FLAGS
     options = {}
     index = 0
     while index < len(args):
         name = args[index]
-        if name in options or name not in FLAGS | NUMERIC:
+        if name in options or name not in flags | numeric:
             raise ValueError(f'unexpected or duplicate option {name!r}')
         index += 1
         value = True
-        if name in NUMERIC:
-            if index >= len(args) or not re.fullmatch(r'[0-9]+[Kk]?' if name == '--num-tokens' else r'[0-9]+', args[index]):
+        if name in numeric:
+            if index >= len(args) or not re.fullmatch(r'[0-9]+[Kk]?' if name == '--num-tokens' and not elastic else r'[0-9]+', args[index]):
                 raise ValueError(f'invalid value for {name}')
             value = args[index]
             index += 1
         options[name] = value
-    if not (NUMERIC - {'--ll-with-icn'}) <= options.keys() or options.get('--ll-with-icn', '0') not in {'0', '1'}:
+    required = numeric - ({'--num-sms', '--prefer-overlap-with-compute'} if elastic else {'--ll-with-icn'})
+    if (not required <= options.keys() or options.get('--ll-with-icn', '0') not in {'0', '1'}
+            or options.get('--prefer-overlap-with-compute', '0') not in {'0', '1'}):
         raise ValueError('missing numeric option or invalid ICN value')
     return options
 
@@ -69,9 +82,11 @@ def load(plan):
             raise ValueError(f'{plan}: invalid or duplicate case {case_id!r}, {name!r}')
         ids.add(case_id)
         names.add(name)
-        options = case_options(case['args'])
-        if script not in SCRIPTS or options['--num-pernode'] != str(cards):
-            raise ValueError(f'{name}: invalid test script or --num-pernode')
+        if script not in SCRIPTS or (script in ELASTIC) != ('_V2' in label):
+            raise ValueError(f'{name}: invalid test script for the plan')
+        options = case_options(case['args'], script)
+        if processes_per_node(script, options) not in ({1, cards} if script == 'test_pp.py' else {cards}):
+            raise ValueError(f'{name}: invalid process count')
         expected_env = {}
         if script == 'test_internode.py':
             expected_env['DEEPEP_INTERNODE_TRANSPORT_MODE'] = '1'
@@ -96,7 +111,9 @@ def matrix(profile):
             raise ValueError('mixed source revisions')
         revision = src
         nodes, platform = data['nodes'], data['platform']
-        if profile == 'daily' and nodes > 4:
+        if profile == 'smoke' and plan not in SMOKE_PLANS:
+            continue
+        if profile == 'daily' and (nodes > 4 or 'multi2rack' in plan):
             continue
         count = len(data['cases'])
         if profile == 'smoke':
@@ -114,11 +131,17 @@ def matrix(profile):
         for i, (start, end) in enumerate(groups, 1):
             rows.append({'id': f'{plan}-{i:02}', 'plan': plan, 'platform': platform, 'nodes': nodes,
                          'cards': data['cards_per_node'], 'start': start, 'end': end, 'count': end - start,
-                         'node_selector': SELECTORS[platform], 'rack_policy': 'same' if platform == 'm890p' and nodes > 1 else '',
+                         'node_selector': SELECTORS[platform], **rack_placement(plan, platform),
                          'segment_policy': 'same' if platform == 'oam810e_eic' else '',
                          'definition_sha256': data['definition_sha256']})
     return {'include': rows}
 
+
+
+def rack_placement(plan, platform):
+    if 'multi2rack' in plan:
+        return {'rack_policy': 'spread', 'rack_count': '2'}
+    return {'rack_policy': 'same' if platform == 'm890p' else '', 'rack_count': ''}
 
 
 def selection(profile, artifact_id, source, wheel, matrix_json):
@@ -140,7 +163,7 @@ def selection(profile, artifact_id, source, wheel, matrix_json):
 def group_selection(group, data, start, end):
     return {'id': group, 'plan': data['id'], 'suite': data['suite'], 'platform': data['platform'],
             'topology': TOPOLOGY[data['platform']], 'nodes': data['nodes'], 'cards_per_node': data['cards_per_node'],
-            'definition_sha256': data['definition_sha256'], 'suite_revision': data['source']['revision'],
+            **rack_placement(data['id'], data['platform']), 'definition_sha256': data['definition_sha256'], 'suite_revision': data['source']['revision'],
             'case_count': end - start,
             'cases': [{key: case[key] for key in ('id', 'name')} for case in data['cases'][start:end]]}
 
@@ -267,7 +290,8 @@ def run_worker(data, case_index, expected_rank):
     case = data['cases'][case_index]
     address, port = rendezvous(data, expected_rank)
     # Run outside the source checkout so imports resolve to the installed wheel.
-    script = ROOT.parents[2] / 'tests/legacy' / case['script']
+    directory = 'elastic' if case['script'] in ELASTIC else 'legacy'
+    script = ROOT.parents[2] / 'tests' / directory / case['script']
     env = os.environ.copy()
     for key in ('DEEPEP_NUM_MAX_ICN_PEERS', 'DEEPEP_INTERNODE_TRANSPORT_MODE', 'LD_DEBUG'):
         env.pop(key, None)
@@ -347,8 +371,9 @@ def run_group(data, start, end, output, logs, groups_sha256):
             codes = [task.result() for task in futures]
             case = data['cases'][index]
             success = not any(codes)
+            slots = processes_per_node(case['script'], case_options(case['args'], case['script']))
             performance = collect([log_path(rank, index) for rank in range(len(destinations))],
-                                  case['script'], data['cards_per_node']) if success else {
+                                  case['script'], slots) if success else {
                                       'status': 'not_collected', 'metrics': {}, 'missing_metric_nodes': {}}
             results.append({'id': case['id'], 'name': case['name'], 'return_codes': codes,
                             'duration_seconds': round(time.monotonic() - now, 3), 'performance': performance})

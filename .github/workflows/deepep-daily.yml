@@ -496,6 +496,7 @@ jobs:
 
           assert deep_ep.__version__
           assert deep_ep.Buffer is not None
+          assert hasattr(extension, "ElasticBuffer"), "Daily requires a V2-enabled PCCL/GIN build"
           assert extension.__file__.endswith('.so')
           print(f'DeepEP {deep_ep.__version__} imported from {deep_ep.__file__}')
           print(f'Compiled extension: {extension.__file__}')
@@ -630,6 +631,7 @@ jobs:
           nproc_per_node: ${{ matrix.cards }}
           node_selector: ${{ matrix.node_selector }}
           rack_policy: ${{ matrix.rack_policy }}
+          rack_count: ${{ matrix.rack_count }}
           segment_policy: ${{ matrix.segment_policy }}
           namespace: ppu-sched
           timeout_minutes: 1440

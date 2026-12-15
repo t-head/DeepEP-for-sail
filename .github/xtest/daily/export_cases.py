@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export the five DeepEP V1 performance plans without importing test suites."""
+"""Export DeepEP SHM and EIC performance plans without importing test suites."""
 import argparse
 import ast
 import csv
@@ -9,15 +9,22 @@ import re
 import shlex
 import subprocess
 
-PLANS = {
-    'shm-single': ('SHM_single_node', 'm890p', 1, 8),
-    'shm-nodes2': ('SHM_nodes2', 'm890p', 2, 8),
-    'shm-nodes4': ('SHM_nodes4', 'm890p', 4, 8),
-    'shm-nodes8': ('SHM_nodes8', 'm890p', 8, 8),
-    'eic-nodes2': ('EIC_nodes2', 'oam810e_eic', 2, 16),
-}
-SCRIPTS = {'test_intranode.py', 'test_internode.py', 'test_low_latency.py'}
+SHM_VARIANTS = {'shm': 'SHM', 'shm-v2': 'SHM_V2', 'shm-v2-sm': 'SHM_V2_sm'}
+PLANS = {f'{plan}-{suffix}': (f'{csv}_{label}', 'm890p', nodes, 8)
+         for plan, csv in SHM_VARIANTS.items()
+         for suffix, label, nodes in [('single', 'single_node', 1), ('nodes2', 'nodes2', 2),
+                                      ('nodes4', 'nodes4', 4), ('nodes8', 'nodes8', 8),
+                                      ('multi2rack-nodes4', 'multi2rack_nodes4', 4)]}
+PLANS['eic-nodes2'] = ('EIC_nodes2', 'oam810e_eic', 2, 16)
+ELASTIC = {'test_ep.py', 'test_pp.py', 'test_agrs.py', 'test_engram.py', 'test_barrier.py'}
+LEGACY = {'test_intranode.py', 'test_internode.py', 'test_low_latency.py'}
+SCRIPTS = ELASTIC | LEGACY
 PREFIX = '/home/image/DeepEP/tests/'
+
+
+def processes_per_node(script, options):
+    option = '--num-processes' if script in ELASTIC else '--num-pernode'
+    return int(options[option])
 
 
 def export_plan(root, revision, plan_id):
@@ -51,17 +58,22 @@ def export_plan(root, revision, plan_id):
                 raise ValueError(f'{name}: unsupported command prefix {part}')
             env[key] = value
         script, *args = command[python + 1:]
-        if not script.startswith(PREFIX) or script.removeprefix(PREFIX) not in SCRIPTS:
+        native = script.removeprefix(PREFIX)
+        is_elastic = '_V2' in label
+        allowed = {'elastic/' + name for name in ELASTIC} if is_elastic else LEGACY
+        if not script.startswith(PREFIX) or native not in allowed:
             raise ValueError(f'{name}: unsupported test script {script}')
-        if args.count('--num-pernode') != 1 or args[args.index('--num-pernode') + 1] != str(cards):
-            raise ValueError(f'{name}: --num-pernode disagrees with the scheduler allocation')
+        script_name = Path(native).name
+        opt = '--num-processes' if is_elastic else '--num-pernode'
+        if args.count(opt) != 1 or int(args[args.index(opt) + 1]) not in ({1, cards} if script_name == 'test_pp.py' else {cards}):
+            raise ValueError(f'{name}: {opt} disagrees with the scheduler allocation')
         if '--MODE' in args:
             idx = args.index('--MODE')
             if args.count('--MODE') != 1 or args[idx + 1] != '1':
                 raise ValueError(f'{name}: unsupported transport mode')
             env['DEEPEP_INTERNODE_TRANSPORT_MODE'] = args[idx + 1]
             del args[idx:idx + 2]
-        cases.append({'id': row['case ID'], 'name': name, 'script': script.removeprefix(PREFIX), 'args': args, 'env': env})
+        cases.append({'id': row['case ID'], 'name': name, 'script': script_name, 'args': args, 'env': env})
     payload = {'schema_version': 1, 'id': plan_id, 'suite': rows[0]['suite'], 'platform': platform,
                'nodes': nodes, 'cards_per_node': cards, 'source': {'csv': file, 'revision': revision}}
     # Keep one case per line so the full command and case boundaries are easy to review.
@@ -79,6 +91,11 @@ def main():
     revision = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
     if not re.fullmatch('[0-9a-f]{40}', revision):
         raise ValueError('expected full source revision')
+    actual_shm = {path.name for path in (root / 'csv/perf').glob('*SHM*.csv')
+                  if 'multi2rack' not in path.name or path.name.endswith('_multi2rack_nodes4_plan.csv')}
+    expected_shm = {f'perf_{label}_plan.csv' for label, platform, _, _ in PLANS.values() if platform == 'm890p'}
+    if actual_shm != expected_shm:
+        raise SystemExit(f'SHM CSV inventory changed: missing={expected_shm - actual_shm}, new={actual_shm - expected_shm}')
     args.output.mkdir(parents=True, exist_ok=True)
     for plan_id in PLANS:
         text = export_plan(root, revision, plan_id)

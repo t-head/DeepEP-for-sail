@@ -30,6 +30,67 @@ REQUIRED = {
 }
 
 
+# V2 emits one rank-tagged measurement per mode. Keep EP mode, PP hide/concurrency
+# and AGRS size/inplace/batched separate, as in the source suite's collector.
+ELASTIC_PATTERNS = {
+    'test_ep.py': re.compile(r'EP:\s*(\d+)\s*/\s*(\d+)\s*\|\s*'
+                            r'(dispatch|expanded dispatch|cached dispatch|combine|reduced combine):\s*'
+                            + NUM + r'\s*GB/s \(SO\),\s*' + NUM + r'\s*GB/s \(SU\),\s*' + NUM
+                            + r'\s*us,\s*[0-9.]+\s*bytes\s*\|\s*(?:copy|reduce):\s*'
+                            + NUM + r'\s*GB/s,\s*' + NUM + r'\s*us'),
+    'test_pp.py': re.compile(r'EP:\s*(\d+)\s*/\s*(\d+)\s*\|\s*hide=([01]), concurrent=(\d+)\s*\|\s*send:\s*'
+                            + NUM + r'\s*us,\s*' + NUM + r'\s*GB/s\s*\|\s*recv:\s*'
+                            + NUM + r'\s*us,\s*' + NUM + r'\s*GB/s'),
+    'test_engram.py': re.compile(r'Rank\s*(\d+)\s*/\s*(\d+)\s*\|\s*issue:\s*'
+                                + NUM + r'\s*us,\s*wait:\s*' + NUM + r'\s*us,\s*' + NUM + r'\s*GB/s'),
+    'test_agrs.py': re.compile(r'Rank:\s*(\d+)\s*/\s*(\d+)\s*\|\s*(\d+)\s*x\s*(\d+)\s*(MB|KB)\s*\|\s*avg:\s*'
+                              + NUM + r'\s*us(?:,\s*' + NUM + r'\s*GB/s)?\s*\(inplace=([01]), batched=([01])\)'),
+    'test_barrier.py': re.compile(r'EP:\s*(\d+)\s*/\s*(\d+),\s*barrier time:\s*' + NUM + r'\s*us'),
+}
+EP_FLAGS = ('do_handle_copy', 'expert_alignment', 'use_fp8_dispatch', 'num_bias',
+            'with_previous_event', 'async_with_compute_stream', 'allocate_on_comm_stream')
+
+
+def parse_elastic(lines, script, rank, processes, nodes):
+    runs, units = defaultdict(list), {}
+    mode = ''
+    for line in lines:
+        if script == 'test_ep.py' and '> Testing with ' in line:
+            pairs = dict(re.findall(r'(\w+)=(\w+)', line))
+            mode = '_'.join(pairs[k].lower() for k in EP_FLAGS) if all(k in pairs for k in EP_FLAGS) else ''
+            continue
+        match = ELASTIC_PATTERNS[script].search(line)
+        if not match:
+            continue
+        global_rank, total, *values = match.groups()
+        if int(total) != nodes * processes or int(global_rank) // processes != rank:
+            continue
+        if script == 'test_ep.py':
+            if not mode:
+                continue
+            operation, *values = values
+            prefix = 'v2.ep.' + mode + '.' + operation.replace(' ', '_')
+            metrics = ('so_gbps', 'su_gbps', 'latency_us', 'epilogue_gbps', 'epilogue_us')
+        elif script == 'test_pp.py':
+            hide, concurrency, *values = values
+            prefix = f'v2.pp.hide{hide}_concurrent{concurrency}'
+            metrics = ('send_us', 'send_gbps', 'recv_us', 'recv_gbps')
+        elif script == 'test_agrs.py':
+            count, size, unit, latency, bandwidth, inplace, batched = values
+            prefix = f'v2.agrs.size{count}x{size}{unit.lower()}_inplace{inplace}_batched{batched}'
+            values, metrics = (latency, bandwidth), ('latency_us', 'bandwidth_gbps')
+        elif script == 'test_engram.py':
+            prefix, metrics = 'v2.engram', ('issue_us', 'wait_us', 'bandwidth_gbps')
+        else:
+            prefix, metrics = 'v2.barrier', ('latency_us',)
+        for label, value in zip(metrics, values):
+            if value is not None and isfinite(float(value)):
+                name = f'{prefix}.{label}'
+                runs[name].append(float(value))
+                units[name] = 'GB/s' if label.endswith('_gbps') else 'us'
+    return runs, units
+
+
 def parse_node(lines, script, node_rank, cards):
     samples = defaultdict(list)
     units = {}
@@ -77,11 +138,14 @@ def collect(log_paths, script, cards):
     units = {}
     for rank, path in enumerate(log_paths):
         with path.open(encoding='utf-8', errors='replace') as stream:
-            samples, node_units = parse_node(stream, script, rank, cards)
+            if script in ELASTIC_PATTERNS:
+                samples, node_units = parse_elastic(stream, script, rank, cards, len(log_paths))
+            else:
+                samples, node_units = parse_node(stream, script, rank, cards)
         per_node.append(samples)
         units.update(node_units)
     metrics, missing = {}, {}
-    for name in sorted(units.keys() | REQUIRED[script]):
+    for name in sorted(units.keys() | REQUIRED.get(script, set())):
         absent = [rank for rank, node in enumerate(per_node) if not node.get(name)]
         if absent:
             missing[name] = absent
@@ -89,5 +153,7 @@ def collect(log_paths, script, cards):
             values = [value for node in per_node for value in node[name]]
             metrics[name] = {'mean': round(fsum(values) / len(values), 2), 'unit': units[name],
                              'nodes': len(per_node), 'samples': len(values)}
+    if not units:
+        missing['no_metrics'] = list(range(len(log_paths)))
     return {'status': 'incomplete' if missing else 'complete', 'metrics': metrics,
             'missing_metric_nodes': missing}
