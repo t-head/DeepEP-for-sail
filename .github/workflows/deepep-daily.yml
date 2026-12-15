@@ -550,6 +550,10 @@ jobs:
           set -euo pipefail
           umask 022
           root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # cluster-run grants cross-runner write access only when it creates the run root.
+          # Stage-selection creates it first; keep the digest tree read-only to other UIDs.
+          mkdir -p "$root"
+          chmod 1777 "$root"
           digest=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py selection "$DAILY_PROFILE" "$root/cache/case-groups")
           [[ $digest =~ ^[a-f0-9]{64}$ ]]
           echo "groups_sha256=$digest" >> "$GITHUB_OUTPUT"
