@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from performance import collect
-from run_cases import load, matrix, run_group, run_worker
+from run_cases import load, matrix, run_group, run_worker, selection, stage_selection
 
 
 
@@ -51,6 +51,17 @@ class TestDaily(unittest.TestCase):
                         self.assertLessEqual(group['count'], 64)
                         self.assertEqual(group['segment_policy'], 'same' if plan.startswith('eic-') else '')
                         self.assertEqual(group['rack_policy'], 'same' if group['nodes'] > 1 and plan.startswith('shm-') else '')
+
+    def test_incremental_selection_is_deterministic_and_content_addressed(self):
+        with patch.dict(os.environ, DEEPEP_REVISION='a' * 40):
+            selected = selection('smoke', 123)
+            self.assertEqual(selected['case_count'] if 'case_count' in selected else sum(g['case_count'] for g in selected['groups']), 5)
+            self.assertTrue(all(group['cases'] for group in selected['groups']))
+            self.assertEqual(selection('smoke', 123), selected)
+            with tempfile.TemporaryDirectory() as tmp:
+                digest = stage_selection('smoke', 123, tmp)
+                self.assertEqual(stage_selection('smoke', 123, tmp), digest)
+                self.assertEqual(json.loads((Path(tmp) / digest / 'selection.json').read_text()), selected)
 
     def test_all_ranks_complete_before_next_case_and_failure_is_reported(self):
         data = load('eic-nodes2')

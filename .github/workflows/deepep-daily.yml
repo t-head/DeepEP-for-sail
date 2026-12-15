@@ -256,6 +256,7 @@ jobs:
     timeout-minutes: 360
     outputs:
       artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
+      artifact_id: ${{ steps.wheel-artifact.outputs.artifact-id }}
     env:
       IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
       source_home: /workspace/source/DeepEP
@@ -415,6 +416,7 @@ jobs:
           ls -lh
 
       - name: Upload SAIL wheel
+        id: wheel-artifact
         uses: actions/upload-artifact@v4
         with:
           name: deepep-sail-ubuntu2404-py312
@@ -511,9 +513,29 @@ jobs:
             "${IMAGE}" \
             bash /tmp/test-sail.sh
 
+  stage-selection:
+    name: Stage the selected Case identities on NAS
+    needs: [prepare, build, test]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 20
+    env:
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+      - run: |
+          python3 -B DeepEP/.github/xtest/daily/run_cases.py selection \
+            '${{ needs.prepare.outputs.daily_profile }}' '${{ needs.build.outputs.artifact_id }}' \
+            '/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/cache/case-groups'
+
   daily-hardware:
     name: Daily / ${{ matrix.id }} (${{ matrix.count }} cases)
-    needs: [prepare, build, test]
+    needs: [prepare, build, test, stage-selection]
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
