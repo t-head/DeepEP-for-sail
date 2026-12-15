@@ -9,7 +9,9 @@ The weekday cron is 19:00 (UTC+8). Monday through Thursday use `daily` (378
 cases); Friday uses `full` (484 cases). Manually run **DeepEP Daily** with
 `profile` set to `daily`, `full`, or `smoke` (one source case per topology).
 Before the workflow is on the default branch, pushes touching Daily files on
-`ci/deepep-daily` or a `ci/deepep-daily-*` branch run `smoke`.
+`ci/deepep-daily` or a `ci/deepep-daily-*` branch run `smoke`. To explicitly
+validate `full` before the workflow is dispatchable on `main`, push a Daily
+change on `ci/deepep-daily` with `[deepep-full]` in the tip commit message.
 
 | Source CSV | Platform | Nodes × cards | Cases |
 | --- | --- | --- | ---: |
@@ -57,3 +59,16 @@ printing or publishing performance data in GitHub Actions. No direct QG/ES
 upload is performed. Raw benchmark logs are private under
 `deepep-daily-raw/<group>/node-XX/`, with node 00 belonging to the master.
 Scheduler logs remain separate and private.
+
+Before scheduling hardware, `stage-selection` freezes the prepared matrix and
+its ordered Case identities under
+`cache/case-groups/<groups_sha256>/selection.json` on the run/attempt's NAS.
+The digest uses the same tree framing as PCCL. The NAS selection binds the
+GitHub wheel artifact ID, wheel hash, source commit and each group's definition
+hash. The hardware runner checks it before starting Cases.
+
+Each shard atomically writes an empty summary and appends one completed Case at
+a time, including `groups_sha256`, without rewriting any completed Case. The
+final NAS job reconciles exactly the selected IDs, order, counts, and all-node
+results for every group and writes `deepep-daily-reconciliation.json` at the
+attempt root. GitHub Actions does not publish these files to ES.

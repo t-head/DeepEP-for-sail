@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import io
 import json
@@ -10,7 +11,10 @@ import unittest
 from unittest.mock import patch
 
 from performance import collect
-from run_cases import load, matrix, run_group, run_worker
+from run_cases import (
+    atomic_json, group_selection, json_bytes, load, matrix, read_selection, reconcile, run_group, run_worker,
+    selection, selection_digest, stage_selection,
+)
 
 
 
@@ -52,6 +56,55 @@ class TestDaily(unittest.TestCase):
                         self.assertEqual(group['segment_policy'], 'same' if plan.startswith('eic-') else '')
                         self.assertEqual(group['rack_policy'], 'same' if group['nodes'] > 1 and plan.startswith('shm-') else '')
 
+    def test_selection_matches_full_matrix_and_stage_is_immutable(self):
+        expected = matrix('full')
+        args = ('full', '123', 'a' * 40, 'b' * 64, json.dumps(expected))
+        value = selection(*args)
+        self.assertEqual(value, selection(*args))
+        self.assertEqual(sum(g['case_count'] for g in value['groups']), 484)
+        for row, group in zip(expected['include'], value['groups']):
+            self.assertEqual(group, group_selection(row['id'], load(row['plan']), row['start'], row['end']))
+        with self.assertRaisesRegex(ValueError, 'prepared matrix'):
+            selection(*args[:-1], json.dumps(matrix('smoke')))
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+            root = Path(tmp)
+            futures = [pool.submit(stage_selection, value, root) for _ in range(2)]
+            digest = selection_digest(json_bytes(value))
+            self.assertEqual([future.result() for future in futures], [digest, digest])
+            self.assertEqual(read_selection(root, digest), value)
+            self.assertEqual(list(root.iterdir()), [root / digest])
+            (root / digest / 'selection.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'selection differs'):
+                stage_selection(value, root)
+
+    def test_reconciliation_rejects_incomplete_order_and_wrong_selection(self):
+        data = load('shm-single')
+        group = group_selection('shm-single-01', data, 0, 2)
+        value = {'groups': [group], 'source_revision': 'a' * 40, 'wheel_sha256': 'b' * 64,
+                 'build_artifact_id': '123', 'profile': 'full'}
+        digest = 'd' * 64
+        report = {**group, 'schema_version': 2, 'groups_sha256': digest, 'source_sha': value['source_revision'],
+                  'wheel_sha256': value['wheel_sha256']}
+        cases = [dict(case, return_codes=[0], performance={'status': 'complete', 'missing_metric_nodes': {},
+                      'metrics': {'intra.combine.nvl_gbps': {'mean': 3, 'unit': 'GB/s', 'samples': 1, 'nodes': 1}}})
+                 for case in group['cases']]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / group['id'] / 'summary.json'
+            path.parent.mkdir()
+            for bad in ([], cases[:1], cases[::-1]):
+                atomic_json(path, dict(report, cases=bad))
+                with self.assertRaisesRegex(ValueError, 'identities, counts or ordering'):
+                    reconcile(root, value, digest)
+            atomic_json(path, dict(report, cases=cases))
+            with self.assertRaisesRegex(ValueError, 'selection mismatch'):
+                reconcile(root, value, 'e' * 64)
+            receipt = reconcile(root, value, digest)
+            self.assertEqual(receipt['case_count'], 2)
+            (root / 'unexpected-01').mkdir()
+            with self.assertRaisesRegex(ValueError, 'shards differ'):
+                reconcile(root, value, digest)
+
     def test_all_ranks_complete_before_next_case_and_failure_is_reported(self):
         data = load('eic-nodes2')
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,8 +125,11 @@ class TestDaily(unittest.TestCase):
                 else:
                     self.assertEqual(argv[0], 'python3')
                 with lock:
+                    current = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
+                    self.assertEqual(len(current['cases']), index)
                     if index == 1:
                         self.assertTrue({(0, 0), (0, 1)} <= calls)
+                        self.assertEqual(current['cases'][0]['return_codes'], [0, 17])
                     calls.add((index, rank))
                 stdout.write(inter_lines(20 + 20 * rank).encode())
                 return subprocess.CompletedProcess(argv, 17 if (index, rank) == (0, 1) else 0)
@@ -82,12 +138,13 @@ class TestDaily(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     mask = os.umask(0o077)
                     try:
-                        self.assertEqual(run_group(data, 0, 2, output, logs), 1)
+                        self.assertEqual(run_group(data, 0, 2, output, logs, 'd' * 64), 1)
                     finally:
                         os.umask(mask)
             report = json.loads((output / 'summary.json').read_text(encoding='utf-8'))
             self.assertEqual([row['return_codes'] for row in report['cases']], [[0, 17], [0, 0]])
             self.assertEqual(report['wheel_sha256'], 'b' * 64)
+            self.assertEqual(report['groups_sha256'], 'd' * 64)
             self.assertEqual(report['cases'][0]['performance']['status'], 'not_collected')
             self.assertEqual(report['cases'][1]['performance']['metrics']['inter.dispatch.bf16.rdma_gbps'],
                              {'mean': 30, 'unit': 'GB/s', 'nodes': 2, 'samples': 2})

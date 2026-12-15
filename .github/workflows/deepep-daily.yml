@@ -1,5 +1,5 @@
 name: DeepEP Daily
-run-name: DeepEP Daily · ${{ github.ref_name }} · ${{ inputs.profile || (github.event_name == 'push' && 'smoke' || 'scheduled') }}
+run-name: DeepEP Daily · ${{ github.ref_name }} · ${{ inputs.profile || (github.event_name == 'push' && (github.ref == 'refs/heads/ci/deepep-daily' && contains(github.event.head_commit.message, '[deepep-full]') && 'full' || 'smoke') || 'scheduled') }}
 
 on:
   schedule:
@@ -58,7 +58,7 @@ jobs:
         id: mode
         env:
           EVENT_SCHEDULE: ${{ github.event.schedule }}
-          PROFILE: ${{ inputs.profile || 'smoke' }}
+          PROFILE: ${{ inputs.profile || (github.event_name == 'push' && (github.ref == 'refs/heads/ci/deepep-daily' && contains(github.event.head_commit.message, '[deepep-full]') && 'full' || 'smoke')) || 'smoke' }}
         run: |
           set -euo pipefail
           case "$EVENT_SCHEDULE" in
@@ -256,6 +256,7 @@ jobs:
     timeout-minutes: 360
     outputs:
       artifact_sha256: ${{ steps.artifact.outputs.sha256 }}
+      artifact_id: ${{ steps.wheel-artifact.outputs.artifact-id }}
     env:
       IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
       source_home: /workspace/source/DeepEP
@@ -415,6 +416,7 @@ jobs:
           ls -lh
 
       - name: Upload SAIL wheel
+        id: wheel-artifact
         uses: actions/upload-artifact@v4
         with:
           name: deepep-sail-ubuntu2404-py312
@@ -511,9 +513,51 @@ jobs:
             "${IMAGE}" \
             bash /tmp/test-sail.sh
 
+  stage-selection:
+    name: Stage the selected Case identities on NAS
+    needs: [prepare, build, test]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 20
+    outputs:
+      groups_sha256: ${{ steps.selection.outputs.groups_sha256 }}
+    env:
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      DAILY_MATRIX: ${{ needs.prepare.outputs.daily_matrix }}
+      DAILY_PROFILE: ${{ needs.prepare.outputs.daily_profile }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+      - name: Ensure Python is available in the NAS reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+
+      - name: Publish the content-addressed Case selection
+        id: selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 022
+          root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          digest=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py selection "$DAILY_PROFILE" "$root/cache/case-groups")
+          [[ $digest =~ ^[a-f0-9]{64}$ ]]
+          echo "groups_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "Published Case selection ($digest) for wheel artifact $BUILD_ARTIFACT_ID."
+
   daily-hardware:
     name: Daily / ${{ matrix.id }} (${{ matrix.count }} cases)
-    needs: [prepare, build, test]
+    needs: [prepare, build, stage-selection]
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
@@ -529,6 +573,8 @@ jobs:
       IMAGE: download.t-head.cn/docker_release/pytorch:sdk2.2.1-2.13.0-ubuntu24.04-hggcrt3-py312-20261123
       DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
       EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      GROUPS_SHA256: ${{ needs.stage-selection.outputs.groups_sha256 }}
       DAILY_GROUP: ${{ matrix.id }}
       DAILY_PLAN: ${{ matrix.plan }}
       DAILY_START: ${{ matrix.start }}
@@ -562,6 +608,15 @@ jobs:
           test "$sha" = "$EXPECTED_WHEEL_SHA256"
           grep -Fxq "commit=$DEEPEP_REVISION" build-info.txt
 
+      - name: Ensure Python is available in the NAS reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+
       - name: Run hardware shard
         uses: t-head/ci-infra/cluster-run@main
         with:
@@ -589,27 +644,55 @@ jobs:
             result_dir="$root/deepep-daily-results/$DAILY_GROUP"
             logs="$root/deepep-daily-raw/$DAILY_GROUP"
             python3 -B "$SOURCE_DIR/DeepEP/.github/xtest/daily/run_cases.py" group \
-              "$DAILY_PLAN" "$DAILY_DEFINITION_SHA256" "$DAILY_START" "$DAILY_END" "$result_dir" "$logs"
+              "$DAILY_PLAN" "$DAILY_DEFINITION_SHA256" "$DAILY_START" "$DAILY_END" "$result_dir" "$logs" \
+              "$root/cache/case-groups" "$GROUPS_SHA256"
 
       - name: Verify the aggregated result is readable on NAS
-        env:
-          EXPECTED_CASES: ${{ matrix.count }}
-          EXPECTED_NODES: ${{ matrix.nodes }}
         run: |
           set -euo pipefail
-          result="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/deepep-daily-results/$DAILY_GROUP/summary.json"
-          test -r "$result"
-          jq -e --arg source "$DEEPEP_REVISION" --arg wheel "$EXPECTED_WHEEL_SHA256" \
-            --arg digest "$DAILY_DEFINITION_SHA256" --argjson count "$EXPECTED_CASES" --argjson nodes "$EXPECTED_NODES" \
-            '.schema_version == 2 and .source_sha == $source and .wheel_sha256 == $wheel and
-             .definition_sha256 == $digest and .nodes == $nodes and (.cases | length == $count) and
-             all(.cases[]; .performance.status == "complete" and (.performance.metrics | length > 0) and
-                 all(.performance.metrics[]; .nodes == $nodes))' "$result" >/dev/null
-          echo 'Verified the complete all-node performance report on NAS.'
+          root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          python3 -B DeepEP/.github/xtest/daily/run_cases.py reconcile \
+            "$root/cache/case-groups" "$GROUPS_SHA256" "$root/deepep-daily-results" --group "$DAILY_GROUP"
+
+  reconcile:
+    name: Reconcile the final Daily NAS results
+    needs: [prepare, build, stage-selection, daily-hardware]
+    runs-on: k8s-runner-group-cpu-thead
+    container:
+      image: ghcr.io/actions/actions-runner:latest
+    timeout-minutes: 20
+    env:
+      DEEPEP_REVISION: ${{ needs.prepare.outputs.source_sha }}
+      EXPECTED_WHEEL_SHA256: ${{ needs.build.outputs.artifact_sha256 }}
+      BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      GROUPS_SHA256: ${{ needs.stage-selection.outputs.groups_sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+      - name: Ensure Python is available in the NAS reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3
+          fi
+
+      - name: Compare all shard summaries to the frozen Case selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          python3 -B DeepEP/.github/xtest/daily/run_cases.py reconcile \
+            "$root/cache/case-groups" "$GROUPS_SHA256" "$root/deepep-daily-results" \
+            --output "$root/deepep-daily-reconciliation.json"
 
   daily-summary:
     name: Daily result
-    needs: [prepare, build, test, daily-hardware]
+    needs: [prepare, build, test, stage-selection, daily-hardware, reconcile]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -618,7 +701,9 @@ jobs:
       PREPARE: ${{ needs.prepare.result }}
       BUILD: ${{ needs.build.result }}
       WHEEL_TEST: ${{ needs.test.result }}
+      SELECTION: ${{ needs.stage-selection.result }}
       HARDWARE: ${{ needs.daily-hardware.result }}
+      RECONCILIATION: ${{ needs.reconcile.result }}
     steps:
       - name: Report and require every Daily stage
         run: |
@@ -629,6 +714,9 @@ jobs:
             echo "- Prepare: $PREPARE"
             echo "- SAIL wheel build: $BUILD"
             echo "- Wheel smoke test: $WHEEL_TEST"
+            echo "- NAS Case selection: $SELECTION"
             echo "- Dual-platform hardware matrix: $HARDWARE"
+            echo "- Final NAS reconciliation: $RECONCILIATION"
           } >> "$GITHUB_STEP_SUMMARY"
-          [[ $PREPARE == success && $BUILD == success && $WHEEL_TEST == success && $HARDWARE == success ]]
+          [[ $PREPARE == success && $BUILD == success && $WHEEL_TEST == success &&
+             $SELECTION == success && $HARDWARE == success && $RECONCILIATION == success ]]

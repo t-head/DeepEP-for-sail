@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Validate Daily definitions, shard by hardware, and run the exact case argv on every node."""
 import argparse
+import errno
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 from export_cases import PLANS, SCRIPTS
 from performance import collect
 
 ROOT = Path(__file__).resolve().parent
+TOPOLOGY = {'m890p': 'ICN64_890P_CX8', 'oam810e_eic': '810E_EIC'}
 SELECTORS = {'m890p': 'board-type=ZW-M890P,nic-type=cx8',
              'oam810e_eic': 'board-type=OAM-810E,nic-type=eic'}
 NUMERIC = {'--num-pernode', '--num-tokens', '--num-experts', '--num-topk', '--hidden-size', '--ll-with-icn'}
@@ -116,6 +120,136 @@ def matrix(profile):
     return {'include': rows}
 
 
+
+def selection(profile, artifact_id, source, wheel, matrix_json):
+    if not re.fullmatch(r'[1-9][0-9]*', str(artifact_id)) or not re.fullmatch(r'[0-9a-f]{40}', source):
+        raise ValueError('invalid wheel artifact ID or source revision')
+    if not re.fullmatch(r'[0-9a-f]{64}', wheel):
+        raise ValueError('invalid wheel SHA-256')
+    actual = matrix(profile)
+    if json.loads(matrix_json) != actual:
+        raise ValueError('prepared matrix does not match the selected Case definitions')
+    groups = []
+    for row in actual['include']:
+        data = load(row['plan'])
+        groups.append(group_selection(row['id'], data, row['start'], row['end']))
+    return {'schema_version': 1, 'repository': 't-head/deepep-for-sail', 'source_revision': source,
+            'build_artifact_id': str(artifact_id), 'wheel_sha256': wheel, 'profile': profile, 'groups': groups}
+
+
+def group_selection(group, data, start, end):
+    return {'id': group, 'plan': data['id'], 'suite': data['suite'], 'platform': data['platform'],
+            'topology': TOPOLOGY[data['platform']], 'nodes': data['nodes'], 'cards_per_node': data['cards_per_node'],
+            'definition_sha256': data['definition_sha256'], 'suite_revision': data['source']['revision'],
+            'case_count': end - start,
+            'cases': [{key: case[key] for key in ('id', 'name')} for case in data['cases'][start:end]]}
+
+
+def json_bytes(value):
+    return (json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + '\n').encode('utf-8')
+
+
+def selection_digest(raw):
+    # The same single-entry tree framing as PCCL case_group_cache.tree_sha256.
+    name = b'selection.json'
+    return hashlib.sha256(len(name).to_bytes(4, 'big') + name + len(raw).to_bytes(8, 'big') + raw).hexdigest()
+
+
+def atomic_json(path, value):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.' + path.name + '-', delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(json_bytes(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            temporary.chmod(0o644)
+            temporary.replace(path)
+        finally:
+            stream.close()
+            temporary.unlink(missing_ok=True)
+
+
+def read_selection(root, digest):
+    if not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('invalid staged selection digest')
+    directory = root / digest
+    path = directory / 'selection.json'
+    if directory.is_symlink() or path.is_symlink() or set(directory.iterdir()) != {path} or not path.is_file():
+        raise ValueError('invalid staged selection tree')
+    raw = path.read_bytes()
+    if selection_digest(raw) != digest:
+        raise ValueError('staged DeepEP Case selection differs')
+    return json.loads(raw)
+
+
+def stage_selection(value, root):
+    raw = json_bytes(value)
+    digest = selection_digest(raw)
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.staging-', dir=root) as temporary:
+        stage = Path(temporary) / 'tree'
+        stage.mkdir()
+        atomic_json(stage / 'selection.json', value)
+        stage.chmod(0o755)
+        try:
+            stage.rename(root / digest)
+        except OSError as error:
+            if error.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.EACCES) or not (root / digest).is_dir():
+                raise
+    if read_selection(root, digest) != value:
+        raise ValueError('staged DeepEP Case selection differs')
+    return digest
+
+
+def verify_selection_identity(value):
+    actual = (value['repository'], value['source_revision'], value['wheel_sha256'], value['build_artifact_id'])
+    expected = ('t-head/deepep-for-sail', os.environ['DEEPEP_REVISION'], os.environ['EXPECTED_WHEEL_SHA256'],
+                os.environ['BUILD_ARTIFACT_ID'])
+    if value['schema_version'] != 1 or actual != expected:
+        raise ValueError('staged Case selection is not bound to the expected source and wheel')
+
+
+def verify_summary(path, group, value, digest):
+    raw = path.read_bytes()
+    report = json.loads(raw)
+    for key in ('plan', 'suite', 'platform', 'nodes', 'cards_per_node', 'definition_sha256', 'suite_revision'):
+        if report[key] != group[key]:
+            raise ValueError(f'{group["id"]}: summary does not match selected {key}')
+    if (report['schema_version'], report['source_sha'], report['wheel_sha256'], report['groups_sha256']) != (
+            2, value['source_revision'], value['wheel_sha256'], digest):
+        raise ValueError(f'{group["id"]}: summary source, wheel or selection mismatch')
+    cases = report['cases']
+    if [{k: c[k] for k in ('id', 'name')} for c in cases] != group['cases'] or len(cases) != group['case_count']:
+        raise ValueError(f'{group["id"]}: final Case identities, counts or ordering differ from the staged selection')
+    for case in cases:
+        codes, perf = case['return_codes'], case['performance']
+        if len(codes) != group['nodes'] or any(type(code) is not int or code != 0 for code in codes):
+            raise ValueError(f'{group["id"]}: Case did not pass on every node')
+        if perf['status'] != 'complete' or perf['missing_metric_nodes'] or not perf['metrics'] or any(
+                metric['nodes'] != group['nodes'] or type(metric['samples']) is not int
+                or metric['samples'] < group['nodes'] or type(metric['mean']) not in (int, float)
+                or not math.isfinite(metric['mean']) or metric['mean'] < 0 or metric['unit'] not in ('GB/s', 'us')
+                for metric in perf['metrics'].values()):
+            raise ValueError(f'{group["id"]}: incomplete or invalid all-node performance')
+    return {'id': group['id'], 'case_count': len(cases), 'summary_sha256': hashlib.sha256(raw).hexdigest()}
+
+
+def reconcile(results, value, digest, group=None):
+    groups = value['groups']
+    if group is not None:
+        groups = [row for row in groups if row['id'] == group]
+        if len(groups) != 1:
+            raise ValueError('unknown hardware shard')
+    elif {p.name for p in results.iterdir()} != {row['id'] for row in groups}:
+        raise ValueError('NAS result shards differ from the staged selection')
+    rows = [verify_summary(results / row['id'] / 'summary.json', row, value, digest) for row in groups]
+    return {'schema_version': 1, 'status': 'PASSED', 'groups_sha256': digest,
+            'source_revision': value['source_revision'], 'build_artifact_id': value['build_artifact_id'],
+            'wheel_sha256': value['wheel_sha256'], 'profile': value['profile'], 'groups': rows,
+            'case_count': sum(row['case_count'] for row in rows)}
+
+
 def rendezvous(data, expected_rank):
     env = os.environ
     nodes = data['nodes']
@@ -156,7 +290,7 @@ def hosts(data):
     return [None, *workers[1:]]
 
 
-def run_group(data, start, end, output, logs):
+def run_group(data, start, end, output, logs, groups_sha256):
     if not 0 <= start < end <= len(data['cases']):
         raise ValueError('invalid case shard')
     rendezvous(data, 0)
@@ -199,11 +333,9 @@ def run_group(data, start, end, output, logs):
         summary = {'schema_version': 2, 'plan': data['id'], 'suite': data['suite'], 'platform': data['platform'],
                    'nodes': data['nodes'], 'cards_per_node': data['cards_per_node'], 'cases': results,
                    'definition_sha256': data['definition_sha256'], 'suite_revision': data['source']['revision'],
-                   'source_sha': os.environ['DEEPEP_REVISION'], 'wheel_sha256': os.environ['EXPECTED_WHEEL_SHA256']}
-        temporary = output / 'summary.tmp'
-        temporary.write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
-        temporary.chmod(0o644)
-        temporary.replace(output / 'summary.json')
+                   'source_sha': os.environ['DEEPEP_REVISION'], 'wheel_sha256': os.environ['EXPECTED_WHEEL_SHA256'],
+                   'groups_sha256': groups_sha256}
+        atomic_json(output / 'summary.json', summary)
 
     results = []
     write_summary()
@@ -230,6 +362,15 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     select = sub.add_parser('matrix')
     select.add_argument('profile', choices=['smoke', 'daily', 'full'])
+    selected = sub.add_parser('selection')
+    selected.add_argument('profile', choices=['smoke', 'daily', 'full'])
+    selected.add_argument('cache', type=Path)
+    check = sub.add_parser('reconcile')
+    check.add_argument('cache', type=Path)
+    check.add_argument('digest')
+    check.add_argument('results', type=Path)
+    check.add_argument('--group')
+    check.add_argument('--output', type=Path)
     for mode in ('group', 'worker'):
         p = sub.add_parser(mode)
         p.add_argument('plan', choices=PLANS)
@@ -239,6 +380,8 @@ def main():
             p.add_argument('end', type=int)
             p.add_argument('output', type=Path)
             p.add_argument('logs', type=Path)
+            p.add_argument('cache', type=Path)
+            p.add_argument('groups_sha256')
         else:
             p.add_argument('index', type=int)
             p.add_argument('rank', type=int)
@@ -246,11 +389,29 @@ def main():
     if args.command == 'matrix':
         print(json.dumps(matrix(args.profile), separators=(',', ':')))
         return 0
+    if args.command == 'selection':
+        value = selection(args.profile, os.environ['BUILD_ARTIFACT_ID'], os.environ['DEEPEP_REVISION'],
+                          os.environ['EXPECTED_WHEEL_SHA256'], os.environ['DAILY_MATRIX'])
+        print(stage_selection(value, args.cache))
+        return 0
+    if args.command == 'reconcile':
+        value = read_selection(args.cache, args.digest)
+        verify_selection_identity(value)
+        receipt = reconcile(args.results, value, args.digest, args.group)
+        if args.output:
+            atomic_json(args.output, receipt)
+        print(f'Verified {receipt["case_count"]} Cases in {len(receipt["groups"])} NAS shard(s).')
+        return 0
     data = load(args.plan)
     if data['definition_sha256'] != args.digest:
         raise ValueError('case definition does not match the prepared digest')
     if args.command == 'group':
-        return run_group(data, args.start, args.end, args.output, args.logs)
+        value = read_selection(args.cache, args.groups_sha256)
+        verify_selection_identity(value)
+        group = group_selection(args.output.name, data, args.start, args.end)
+        if [row for row in value['groups'] if row['id'] == group['id']] != [group]:
+            raise ValueError('worker Case list does not match the staged shard')
+        return run_group(data, args.start, args.end, args.output, args.logs, args.groups_sha256)
     return run_worker(data, args.index, args.rank)
 
 
