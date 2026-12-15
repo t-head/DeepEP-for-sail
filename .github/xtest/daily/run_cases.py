@@ -116,6 +116,43 @@ def matrix(profile):
     return {'include': rows}
 
 
+
+def selection(profile, artifact_id):
+    """Return the exact selected Case identities for incremental NAS consumers."""
+    if not re.fullmatch(r'[1-9][0-9]*', str(artifact_id)):
+        raise ValueError('invalid wheel artifact ID')
+    groups = []
+    for row in matrix(profile)['include']:
+        data = load(row['plan'])
+        cases = [{'id': case['id'], 'name': case['name']}
+                 for case in data['cases'][row['start']:row['end']]]
+        groups.append({'id': row['id'], 'plan': row['plan'], 'suite': data['suite'],
+                       'platform': row['platform'], 'nodes': row['nodes'],
+                       'cards_per_node': row['cards'], 'definition_sha256': row['definition_sha256'],
+                       'case_count': row['count'], 'cases': cases})
+    return {'schema_version': 1, 'repository': 't-head/deepep-for-sail', 'source_revision': os.environ['DEEPEP_REVISION'],
+            'build_artifact_id': str(artifact_id), 'profile': profile, 'groups': groups}
+
+
+def stage_selection(profile, artifact_id, parent):
+    parent = Path(parent)
+    parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(selection(profile, artifact_id), sort_keys=True, indent=2) + '\n').encode()
+    name = b'selection.json'
+    digest = hashlib.sha256(len(name).to_bytes(4, 'big') + name + len(raw).to_bytes(8, 'big') + raw).hexdigest()
+    output = parent / digest
+    if output.exists():
+        if output.is_symlink() or not output.is_dir() or (output / 'selection.json').read_bytes() != raw:
+            raise ValueError('staged DeepEP Case selection differs')
+        return digest
+    temporary = parent / ('.staging-' + str(os.getpid()))
+    temporary.mkdir()
+    (temporary / 'selection.json').write_bytes(raw)
+    temporary.replace(output)
+    return digest
+
+
+
 def rendezvous(data, expected_rank):
     env = os.environ
     nodes = data['nodes']
@@ -229,6 +266,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='command', required=True)
     select = sub.add_parser('matrix')
+    selected = sub.add_parser('selection')
+    selected.add_argument('profile', choices=['smoke', 'daily', 'full'])
+    selected.add_argument('artifact_id')
+    selected.add_argument('stage_root', type=Path)
     select.add_argument('profile', choices=['smoke', 'daily', 'full'])
     for mode in ('group', 'worker'):
         p = sub.add_parser(mode)
@@ -245,6 +286,9 @@ def main():
     args = parser.parse_args()
     if args.command == 'matrix':
         print(json.dumps(matrix(args.profile), separators=(',', ':')))
+        return 0
+    if args.command == 'selection':
+        print(stage_selection(args.profile, args.artifact_id, args.stage_root))
         return 0
     data = load(args.plan)
     if data['definition_sha256'] != args.digest:
