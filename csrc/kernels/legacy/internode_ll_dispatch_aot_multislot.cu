@@ -3,11 +3,10 @@
 // (kMultiSlotTopK = true), i.e. a warp serves slots {warp_id, warp_id +
 // num_warps, ...} with a warp-strided loop.
 //
-// Only geometries with num_topk > num_warps need this, which requires the
-// halved warp budget (device_capability >= 89, so not PPU): halving takes num_warps down
-// to g * (16 / g), which is below 16 for 11 of the 15 possible warp-group
-// counts, so a production num_topk = 16 does not fit there. Without this object
-// such a launch would have to be rejected outright.
+// Only geometries with num_topk > num_warps need this, e.g. under the halved
+// 16-warp budget (device_capability >= 89) where num_warps = g * (16 / g) can
+// drop below num_topk. Without this object such a launch would have to be
+// rejected outright.
 //
 // It is a separate translation unit rather than a second branch inside
 // internode_ll_dispatch_aot.cu because the two instantiate the whole

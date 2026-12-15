@@ -14,25 +14,10 @@
 #include "launch.cuh"
 #include <deep_ep/legacy/common/configs.cuh>
 #include "internode_ll_jit.hpp"
+#include "internode_ll_dispatch_aot.cuh"
 
 namespace deep_ep::legacy {
 namespace internode_ll {
-
-// Re-declare constants and helper needed by the host launchers
-// (original definitions are in configs.cuh)
-#ifndef USE_ICNLINK
-#define USE_ICNLINK  (1 << 0)
-#endif
-#ifndef ALLOW_MNNVL
-#define ALLOW_MNNVL  (1 << 1)
-#endif
-#ifndef SINGLE_NODE
-#define SINGLE_NODE  (1 << 2)
-#endif
-
-static inline bool is_icn_only_host(const int &icn_use) {
-    return ((icn_use & USE_ICNLINK) and (icn_use & ALLOW_MNNVL)) or ((icn_use & USE_ICNLINK) and (icn_use & SINGLE_NODE));
-}
 
 static inline int ceil_div(int a, int b) {
     return (a + b - 1) / b;
@@ -69,34 +54,20 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
     // Keeping num_topk out of the sizing math is what lets num_topk = 16 run on
     // configurations where num_warps_per_group collapses to 1.
     constexpr int kNumMaxTopK = 32;
-    // PTX named barriers only expose IDs 0..15 per CTA and id 0 is reserved for
-    // `__syncthreads()`, so a block can host at most 15 warp groups
-    // (`bar.sync warp_group_id + 1`).
-    constexpr int kNumMaxWarpGroups = 15;
-    int maxWarps = 32;
-
-    auto fits_experts = [&](int eff_sms, int warps) {
-        const int g = ceil_div(num_experts, eff_sms);
-        if (g > kNumMaxWarpGroups) return false;
-        if (warps / g < 1) return false;
-        return ceil_div(num_experts, g) <= eff_sms;
-    };
-    const bool want_half = (num_tokens > num_device_sms and device_capability >= 89);
-    const bool need_half = not fits_experts(num_device_sms, maxWarps);
-    const bool half_warps = ((want_half or need_half)
-                          and device_capability >= 89
-                          and fits_experts(num_device_sms * 2, maxWarps / 2));
-    if (half_warps) {
-        maxWarps /= 2;
-        num_device_sms *= 2;
-    }
-    int num_warp_groups = ceil_div(num_experts, num_device_sms);
-    num_warp_groups = std::min(num_warp_groups, kNumMaxWarpGroups);
-    const int num_warps_per_group = maxWarps / num_warp_groups;
+    const bool icn_only = is_icn_only(icn_use);
+    const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms,
+                                              device_capability, env.dispatch_token_balanced,
+                                              num_topk, num_ranks, icn_only);
+    num_device_sms = geo.num_device_sms;
+    const int num_warp_groups = geo.num_warp_groups;
+    const int num_warps_per_group = geo.num_warps_per_group;
     EP_HOST_ASSERT(num_warp_groups > 0 and num_warps_per_group > 0);
 
-    const auto num_warps = num_warp_groups * num_warps_per_group;
-    const auto num_sms = ceil_div(num_experts, num_warp_groups);
+    const int num_warps = geo.num_warps;
+    const int num_sms = geo.num_sms;
+    EP_HOST_ASSERT(num_warps <= WARP_SIZE);
+    EP_HOST_ASSERT(env.dispatch_token_balanced ? (num_warp_groups <= num_warps)
+                                               : (num_warp_groups <= kNumMaxNamedBarrierGroups));
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     // Only when a warp has to serve more than one top-k slot do we need the
     // warp-strided send loop in the kernel. Passing this as a template argument
@@ -104,11 +75,7 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
     // byte-identical to the pre-num_topk-16 kernel for every geometry we
     // actually launch, num_topk = 16 included, because num_warps is 32 there.
     const bool multi_slot_topk = (num_topk > num_warps);
-    // Expert capacity is a property of the device, not a hard-coded constant:
-    // the kernel is launched cooperatively with `num_sms` blocks that must all
-    // be co-resident, and each block can host at most kNumMaxWarpGroups experts.
-    const int max_supported_experts = num_device_sms * kNumMaxWarpGroups;
-    EP_HOST_ASSERT(num_experts <= max_supported_experts);
+    EP_HOST_ASSERT(num_experts <= geo.max_supported_experts);
     EP_HOST_ASSERT(num_sms <= num_device_sms);
     // NOTE: deliberately no `num_experts / num_ranks <= kNumMaxLocalExperts` here.
     // That constant bounds a shared-memory array that exists only in the overlap
@@ -122,7 +89,6 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
     EP_HOST_ASSERT(quant_size == 32 or quant_size == 128 or quant_size == hidden);
 
     bool use_quant = use_fp8 or use_int8 or use_ue8m0 or use_mxfp4;
-    bool icn_only = is_icn_only_host(icn_use);
 
     if (use_ue8m0)
         EP_HOST_ASSERT(use_mxfp4 or round_scale and "UE8M0 SF requires `round_scale=True`");
@@ -351,7 +317,7 @@ void combine_jit(void* combined_x,
         "num_experts exceeds this combine launch configuration's capacity");
 
     bool use_quant = use_fp8 or use_int8;
-    bool icn_only = is_icn_only_host(icn_use);
+    bool icn_only = is_icn_only(icn_use);
 
     EP_HOST_ASSERT(!(use_quant && (!icn_only) && zero_copy) && "quant is unsupported when input tensor is in RDMA buffer(zero_copy under rdma)");
 
