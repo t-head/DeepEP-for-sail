@@ -569,7 +569,6 @@ jobs:
     timeout-minutes: 1470
     strategy:
       fail-fast: false
-      max-parallel: 4
       matrix: ${{ fromJSON(needs.prepare.outputs.daily_matrix) }}
     defaults:
       run:
