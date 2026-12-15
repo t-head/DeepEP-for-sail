@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "main",
+    "head_sha": "85e1c3702992f4ba55a5c708c9238d61cd147769",
+    "input_fingerprint": "12868a814ca51b88bf1967183fa1c69ab2916512f62c03026b5b8dd7475857a0",
+    "omitted_patches": [],
+    "pr_number": 29,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": ".github/skills/deepep-review-assignment/SKILL.md rewrites review-assignment instructions to force JSON-only classifier output and constrain evidence/input handling; this is a code-review policy and module-classification workflow contract change, not CI execution or communication-runtime/provider behavior."
+    },
+    "run_number": 81
+  },
+  "pending_run_id": 49552509750,
+  "reviewers": {
+    "workflow": 340521072
+  }
+}
