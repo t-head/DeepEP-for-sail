@@ -40,7 +40,7 @@ class TestDaily(unittest.TestCase):
                   'shm-v2-nodes4': 40, 'shm-v2-nodes8': 40, 'shm-v2-multi2rack-nodes4': 15,
                   'shm-v2-sm-single': 40, 'shm-v2-sm-nodes2': 40, 'shm-v2-sm-nodes4': 40,
                   'shm-v2-sm-nodes8': 40, 'shm-v2-sm-multi2rack-nodes4': 15, 'eic-nodes2': 46}
-        for profile, total in [('daily', 634), ('full', 904), ('smoke', 5)]:
+        for profile, total in [('daily', 634), ('full', 904), ('smoke', 16)]:
             with self.subTest(profile=profile):
                 groups = matrix(profile)['include']
                 self.assertEqual(sum(g['count'] for g in groups), total)
@@ -48,11 +48,10 @@ class TestDaily(unittest.TestCase):
                     selection = [g for g in groups if g['plan'] == plan]
                     indices = [i for g in selection for i in range(g['start'], g['end'])]
                     if profile == 'smoke':
-                        if 'v2' in plan or 'multi2rack' in plan:
-                            self.assertEqual(indices, [])
-                        else:
-                            self.assertEqual(len(indices), 1)
-                            self.assertIn(indices[0], range(count))
+                        self.assertEqual(len(indices), 1)
+                        self.assertIn(indices[0], range(count))
+                        if plan.startswith('shm-v2-'):
+                            self.assertEqual(load(plan)['cases'][indices[0]]['script'], 'test_ep.py')
                     elif profile == 'daily' and (plan.endswith('nodes8') or 'multi2rack' in plan):
                         self.assertEqual(indices, [])
                     else:
@@ -114,6 +113,44 @@ class TestDaily(unittest.TestCase):
             (root / 'unexpected-01').mkdir()
             with self.assertRaisesRegex(ValueError, 'shards differ'):
                 reconcile(root, value, digest)
+
+    def test_cross_rack_v2_smoke_summary_binds_nas_metadata_and_metrics(self):
+        value = selection('smoke', '123', 'a' * 40, 'b' * 64, json.dumps(matrix('smoke')))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / 'cache' / 'case-groups'
+            digest = stage_selection(value, cache)
+            frozen = read_selection(cache, digest)
+            group = next(g for g in frozen['groups'] if g['id'] == 'shm-v2-sm-multi2rack-nodes4-01')
+            self.assertEqual(frozen['wheel_sha256'], 'b' * 64)
+            self.assertEqual((group['topology'], group['rack_policy'], group['rack_count']),
+                             ('ICN64_890P_CX8', 'spread', '2'))
+            self.assertEqual(group['suite_revision'], load(group['plan'])['source']['revision'])
+            results = root / 'deepep-daily-results'
+            path = results / group['id'] / 'summary.json'
+            path.parent.mkdir(parents=True)
+            metric = {'mean': 3, 'unit': 'GB/s', 'samples': 32, 'nodes': 4}
+            perf = {'status': 'complete', 'missing_metric_nodes': {},
+                    'metrics': {'v2.ep.mode.dispatch.so_gbps': metric}}
+            record = dict(group['cases'][0], return_codes=[0] * 4, performance=perf)
+            fields = ('plan', 'suite', 'platform', 'nodes', 'cards_per_node', 'definition_sha256', 'suite_revision')
+            report = {key: group[key] for key in fields}
+            report.update(schema_version=2, groups_sha256=digest, source_sha=frozen['source_revision'],
+                          wheel_sha256=frozen['wheel_sha256'], cases=[record])
+            atomic_json(path, report)
+            self.assertEqual(reconcile(results, frozen, digest, group['id'])['case_count'], 1)
+            for key in ('groups_sha256', 'wheel_sha256', 'suite_revision'):
+                with self.subTest(key=key):
+                    atomic_json(path, dict(report, **{key: '0' * len(report[key])}))
+                    with self.assertRaises(ValueError):
+                        reconcile(results, frozen, digest, group['id'])
+            for label, unit, err in [('intra.combine.nvl_gbps', 'GB/s', 'must publish v2.ep'),
+                                     ('v2.ep.mode.dispatch.so_gbps', 'us', 'invalid all-node performance')]:
+                with self.subTest(label=label, unit=unit):
+                    perf['metrics'] = {label: dict(metric, unit=unit)}
+                    atomic_json(path, report)
+                    with self.assertRaisesRegex(ValueError, err):
+                        reconcile(results, frozen, digest, group['id'])
 
     def test_all_ranks_complete_before_next_case_and_failure_is_reported(self):
         data = load('eic-nodes2')

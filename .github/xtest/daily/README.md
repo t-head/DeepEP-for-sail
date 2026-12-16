@@ -7,7 +7,7 @@ It builds and consumes artifacts in its own run, with no checkin dependency.
 
 The weekday cron is 19:00 (UTC+8). Monday through Thursday use `daily` (634
 cases); Friday uses `full` (904 cases). Manually run **DeepEP Daily** with
-`profile` set to `daily`, `full`, or `smoke` (one source case per topology).
+`profile` set to `daily`, `full`, or `smoke` (one source case per CSV plan, 16 total).
 Before the workflow is on the default branch, pushes touching Daily files on
 `ci/deepep-daily` or a `ci/deepep-daily-*` branch run `smoke`. To explicitly
 validate `full` before the workflow is dispatchable on `main`, push a Daily
@@ -49,7 +49,8 @@ python3 -B -m unittest discover -s .github/xtest/daily -p 'test_*.py'
 
 Shards contain up to 64 cases. In-rack SHM shards use `same`; only the three
 4-node `multi2rack` plans are selected, with `spread` and `rack_count: 2`, in
-`full` only. 810E EIC shards stay in the same ICN segment. `cluster-run` installs the tested
+`full` and `smoke`. Every V2/V2 SM smoke shard runs `test_ep.py` to exercise
+`v2.ep.*` metrics end to end through NAS write and read-back. 810E EIC shards stay in the same ICN segment. `cluster-run` installs the tested
 wheel on every worker. The master launches each case on every node with the
 scheduler-assigned node rank and waits for all ranks before launching the next
 case. The test uses the worker image's RDMA stack, not the internal suite's
@@ -77,7 +78,11 @@ its ordered Case identities under
 `cache/case-groups/<groups_sha256>/selection.json` on the run/attempt's NAS.
 The digest uses the same tree framing as PCCL. The NAS selection binds the
 GitHub wheel artifact ID, wheel hash, source commit and each group's definition
-hash. The hardware runner checks it before starting Cases.
+hash. It also records each group's topology, suite revision and rack placement.
+The hardware runner checks it before starting Cases. The attempt and results
+roots permit independent worker UIDs to create shard directories (sticky bit);
+summary directories/files are readable by the NAS collector (0755/0644),
+while per-node raw logs remain private.
 
 Each shard atomically writes an empty summary and appends one completed Case at
 a time, including `groups_sha256`, without rewriting any completed Case. The

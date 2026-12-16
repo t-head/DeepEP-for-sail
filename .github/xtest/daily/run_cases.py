@@ -30,6 +30,7 @@ SHM_ENV = {'NVSHMEM_IBRC_ENABLE_MULTI_PATH': 'true', 'SAILSHMEM_IBGDA_ENABLE_MUL
            'NVSHMEM_SHARED_RQ': 'false', 'PCCL_ALGO': '^TREE', 'SAILSHMEM_IBRC_ENABLE_MULTI_PATH': '1'}
 CASE_TIMEOUT = 1800
 SHARD_SIZE = 64
+NAS_METRIC = re.compile(r'(?:intra|inter|ll|v2\.(?:ep|pp|engram|agrs|barrier))\.[a-z0-9_.]{1,120}')
 
 
 ELASTIC_OPTIONS = {'test_ep.py': {'--num-processes', '--hidden', '--num-experts', '--num-topk', '--num-tokens',
@@ -37,7 +38,6 @@ ELASTIC_OPTIONS = {'test_ep.py': {'--num-processes', '--hidden', '--num-experts'
                    'test_pp.py': {'--num-processes', '--hidden', '--num-tokens'},
                    'test_engram.py': {'--num-processes', '--num-tokens'},
                    'test_agrs.py': {'--num-processes'}, 'test_barrier.py': {'--num-processes'}}
-SMOKE_PLANS = {'shm-single', 'shm-nodes2', 'shm-nodes4', 'shm-nodes8', 'eic-nodes2'}
 
 
 def case_options(args, script=None):
@@ -111,18 +111,17 @@ def matrix(profile):
             raise ValueError('mixed source revisions')
         revision = src
         nodes, platform = data['nodes'], data['platform']
-        if profile == 'smoke' and plan not in SMOKE_PLANS:
-            continue
         if profile == 'daily' and (nodes > 4 or 'multi2rack' in plan):
             continue
         count = len(data['cases'])
         if profile == 'smoke':
-            preferred = ('test_low_latency.py' if platform == 'oam810e_eic' else
+            preferred = ('test_ep.py' if plan.startswith('shm-v2-') else
+                         'test_low_latency.py' if platform == 'oam810e_eic' else
                          'test_internode.py' if nodes in {2, 4} else 'test_intranode.py')
             candidates = [i for i, case in enumerate(data['cases']) if case['script'] == preferred]
             # Check topology-specific behavior with a small but otherwise unchanged source case.
             def tokens(i):
-                value = case_options(data['cases'][i]['args'])['--num-tokens'].lower()
+                value = case_options(data['cases'][i]['args'], preferred)['--num-tokens'].lower()
                 return int(value.rstrip('k')) * (1024 if value.endswith('k') else 1)
             index = min(candidates, key=tokens)
             groups = [(index, index + 1)]
@@ -234,6 +233,8 @@ def verify_selection_identity(value):
 
 
 def verify_summary(path, group, value, digest):
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError(f'{group["id"]}: missing or invalid NAS summary file')
     raw = path.read_bytes()
     report = json.loads(raw)
     for key in ('plan', 'suite', 'platform', 'nodes', 'cards_per_node', 'definition_sha256', 'suite_revision'):
@@ -252,9 +253,14 @@ def verify_summary(path, group, value, digest):
         if perf['status'] != 'complete' or perf['missing_metric_nodes'] or not perf['metrics'] or any(
                 metric['nodes'] != group['nodes'] or type(metric['samples']) is not int
                 or metric['samples'] < group['nodes'] or type(metric['mean']) not in (int, float)
-                or not math.isfinite(metric['mean']) or metric['mean'] < 0 or metric['unit'] not in ('GB/s', 'us')
-                for metric in perf['metrics'].values()):
+                or not math.isfinite(metric['mean']) or metric['mean'] < 0
+                or not NAS_METRIC.fullmatch(name) or not name.endswith(('_gbps', '_us'))
+                or metric['unit'] != ('GB/s' if name.endswith('_gbps') else 'us')
+                for name, metric in perf['metrics'].items()):
             raise ValueError(f'{group["id"]}: incomplete or invalid all-node performance')
+        if value['profile'] == 'smoke' and group['plan'].startswith('shm-v2-') and not all(
+                name.startswith('v2.ep.') for name in perf['metrics']):
+            raise ValueError(f'{group["id"]}: V2 smoke must publish v2.ep metrics')
     return {'id': group['id'], 'case_count': len(cases), 'summary_sha256': hashlib.sha256(raw).hexdigest()}
 
 

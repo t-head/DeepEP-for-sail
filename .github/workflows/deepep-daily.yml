@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Daily (through 4 nodes), full (including 8 nodes), or one case per topology
+        description: Daily (through 4 nodes), full (including 8 nodes), or smoke (one case per CSV plan)
         required: true
         type: choice
         options: [smoke, daily, full]
@@ -553,8 +553,10 @@ jobs:
           root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           # cluster-run grants cross-runner write access only when it creates the run root.
           # Stage-selection creates it first; keep the digest tree read-only to other UIDs.
-          mkdir -p "$root"
-          chmod 1777 "$root"
+          mkdir -p "$root" "$root/deepep-daily-results"
+          # The NAS reader can traverse these roots; different worker UIDs can
+          # create their own shard directories without replacing other shards.
+          chmod 1777 "$root" "$root/deepep-daily-results"
           digest=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py selection "$DAILY_PROFILE" "$root/cache/case-groups")
           [[ $digest =~ ^[a-f0-9]{64}$ ]]
           echo "groups_sha256=$digest" >> "$GITHUB_OUTPUT"
