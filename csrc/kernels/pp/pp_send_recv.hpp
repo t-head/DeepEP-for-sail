@@ -25,7 +25,7 @@ static int get_num_qps(const comm::Context& context) {
 
 static int get_recv_signal_context_idx(const comm::Context& context, const int& num_qps) {
     // Use a dedicated release-signal context when allocated so send and recv never share a QP
-    // context across concurrent streams; otherwise share context 0 with GPU-scoped GIN locking.
+    // context across concurrent streams; otherwise share context 0 with device-scoped GIN locking.
     return context.num_allocated_qps > num_qps ? num_qps : 0;
 }
 

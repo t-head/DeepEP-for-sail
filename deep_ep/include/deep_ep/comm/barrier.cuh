@@ -149,8 +149,8 @@ __forceinline__ __device__ void gin_barrier_wo_local_sync(
             pcclGin(pccl_dev_comm, i, PCCL_GIN_RESOURCE_SHARING_CTA).flush(pcclCoopWarp());
         }
 
-        // World-team barriers may mix direct NVLink writes with GIN signals, so a system-scope
-        // threadfence is required to make the NVLink writes visible before publishing the barrier
+        // World-team barriers may mix direct ICN writes with GIN signals, so a system-scope
+        // threadfence is required to make the ICN writes visible before publishing the barrier
         if constexpr (std::is_same_v<team_t, pcclTeamTagWorld>)
             ptx::fence_acq_rel_sys();
 

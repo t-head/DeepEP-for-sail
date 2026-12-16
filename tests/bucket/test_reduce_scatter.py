@@ -24,7 +24,7 @@ def stochastic_round_bf16_cpu(x: torch.Tensor, self_rank: int, num_ranks: int) -
     """Build the software-rounding reference on CPU while preserving this rank's FP32 shard."""
     values = x.cpu().contiguous()
     bits = values.view(torch.int32).to(torch.int64).view(-1, 4) & 0xffffffff
-    # NOTES: `init_dist` makes CUDA the default device, so CPU tensors must be explicit
+    # NOTES: `init_dist` sets the default device to PPU, so CPU tensors must be explicit
     index = torch.arange(bits.shape[0], dtype=torch.int64, device='cpu')
     weights = torch.tensor([0x5671D42B, 0x9995E499, 0xACE1B8A5, 0xE153538D], dtype=torch.int64, device='cpu')
     h = ((bits * weights).sum(dim=1) + index) & 0xffffffff
@@ -124,7 +124,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
         else:
             torch.testing.assert_close(dst, reference, rtol=1e-1, atol=1e-1) # just a loose check, use tilelang for bitwise alignment for strict correctness
 
-    # Perf NCCL
+    # Perf PCCL
     torch.manual_seed(rank_idx)
     original = torch.randn_like(perf_src)
     nccl_input = original.clone()

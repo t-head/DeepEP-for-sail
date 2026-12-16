@@ -44,7 +44,7 @@ public:
     virtual ~SymmetricMemory() noexcept(0) = default;
 };
 
-// Wraps pcclMemAlloc/pcclMemFree (pure GPU, current default)
+// Wraps pcclMemAlloc/pcclMemFree (pure PPU, current default)
 class GPUSymmetricMemory final : public SymmetricMemory {
     void cleanup() noexcept {
         if (ptr != nullptr) {
@@ -127,7 +127,7 @@ static int64_t get_allocation_granularity(const HGmemAllocationProp& prop) {
 }
 
 // Try hgMemCreate with FABRIC fallback (mirrors pcclMemAlloc logic)
-static void cumem_create_with_fallback(HGmemGenericAllocationHandle* handle,
+static void hgmem_create_with_fallback(HGmemGenericAllocationHandle* handle,
                                        const int64_t& num_bytes, HGmemAllocationProp* prop) {
     if (prop->requestedHandleTypes & HG_MEM_HANDLE_TYPE_FABRIC) {
         HGresult err = lazy_hgMemCreate(handle, num_bytes, prop, 0);
@@ -143,7 +143,7 @@ static void cumem_create_with_fallback(HGmemGenericAllocationHandle* handle,
     }
 }
 
-// Set read/write access for local GPU, and optionally a NUMA node
+// Set read/write access for local PPU, and optionally a NUMA node
 static void set_access(const HGdeviceptr& addr, const int64_t& num_bytes,
                        const int& device_idx, const int& numa_idx = -1) {
     const bool with_cpu = (numa_idx >= 0);
@@ -159,7 +159,7 @@ static void set_access(const HGdeviceptr& addr, const int64_t& num_bytes,
     HGGC_DRIVER_CHECK(lazy_hgMemSetAccess(addr, num_bytes, desc, with_cpu ? 2 : 1));
 }
 
-// GPU main allocation plus a separately backed CPU/GPU storage via HGGC Driver API.
+// PPU main allocation plus a separately backed CPU/PPU storage via HGGC Driver API.
 // The two physical handles share one contiguous VA range.
 class ElasticSymmetricMemory : public SymmetricMemory {
     int64_t num_allocated_bytes = 0;
@@ -205,11 +205,11 @@ public:
         this->ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(addr));
         ScopeExit rollback([&]() noexcept { cleanup(); });
 
-        cumem_create_with_fallback(&gpu_handle, this->num_sym_bytes, &gpu_prop);
+        hgmem_create_with_fallback(&gpu_handle, this->num_sym_bytes, &gpu_prop);
         HGGC_DRIVER_CHECK(lazy_hgMemMap(addr, this->num_sym_bytes, 0, gpu_handle, 0));
         gpu_mapped = true;
 
-        cumem_create_with_fallback(&storage_handle, rdma_storage_stride_bytes, &storage_prop);
+        hgmem_create_with_fallback(&storage_handle, rdma_storage_stride_bytes, &storage_prop);
         HGGC_DRIVER_CHECK(lazy_hgMemMap(
             addr + this->num_sym_bytes, rdma_storage_stride_bytes, 0, storage_handle, 0));
         storage_mapped = true;
@@ -297,8 +297,8 @@ public:
         ScopeExit rollback([&]() noexcept { cleanup(); });
         EP_HOST_ASSERT(reinterpret_cast<uint64_t>(ptr) % allocation_alignment == 0);
 
-        // Map GPU segment
-        cumem_create_with_fallback(&gpu_handle, this->num_sym_bytes, &gpu_prop);
+        // Map PPU segment
+        hgmem_create_with_fallback(&gpu_handle, this->num_sym_bytes, &gpu_prop);
         HGGC_DRIVER_CHECK(lazy_hgMemMap(addr, this->num_sym_bytes, 0, gpu_handle, 0));
         gpu_mapped = true;
 
@@ -354,7 +354,7 @@ public:
 
     ~HybridElasticSymmetricMemory() noexcept override { cleanup(); }
 
-    // Create a CPU/GPU storage segment and export its POSIX FD handle.
+    // Create a CPU/PPU storage segment and export its POSIX FD handle.
     // Returns (pid, fd) handle for cross-process sharing.
     static shared_handle_t create_shared_handle(const int64_t& num_bytes,
                                                 const bool& use_cpu_rdma_storage) {
@@ -375,7 +375,7 @@ public:
             if (handle != 0)
                 best_effort_release("export allocation release", [&] { return lazy_hgMemRelease(handle); });
         });
-        cumem_create_with_fallback(&handle, num_allocated_bytes, &prop);
+        hgmem_create_with_fallback(&handle, num_allocated_bytes, &prop);
         HGGC_DRIVER_CHECK(lazy_hgMemExportToShareableHandle(
             &fd, handle, HG_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR, 0));
 

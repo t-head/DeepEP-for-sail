@@ -136,7 +136,7 @@ def test_dispatch_combine(buffer: deep_ep.EPBuffer, args: argparse.Namespace):
             else:
                 return recv_x
 
-        # Test correctness with NCCL reference
+        # Test correctness with PCCL reference
         if not args.skip_check:
             ref_recv_x, ref_recv_topk_idx, ref_recv_topk_weights, \
                 ref_recv_src_token_idx, ref_num_recv_tokens_per_rank = \

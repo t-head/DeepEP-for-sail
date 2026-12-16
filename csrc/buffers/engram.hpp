@@ -32,6 +32,7 @@ class EngramBuffer: public BufferBase {
     std::vector<int> num_entries_per_layer;
     torch::ScalarType sf_dtype = torch::kFloat;
     bool sf_initialized = false;
+    bool use_fast_group_exclusive = false;
     int configured_entries_per_token = 0;
     int hidden = 0, elem_size = 0;
     int num_max_tokens = 0;
@@ -114,6 +115,15 @@ public:
         configured_entries_per_token = num_entries_per_token;
         num_sf_packs = new_num_sf_packs;
         sf_initialized = false;
+#ifdef PCCL_GIN_HAS_GET_GROUP_EXCLUSIVE
+        use_fast_group_exclusive = pcclGinSupportsGetGroupExclusive(
+            context->dev_comm, context->window,
+            context->rdma_storage_windows.data(),
+            static_cast<int>(context->rdma_storage_windows.size()),
+            static_cast<size_t>(math::checked_mul(new_hidden, new_elem_size)));
+#else
+        use_fast_group_exclusive = false;
+#endif
     }
 
     void write(const std::vector<torch::Tensor>& storages,
@@ -249,6 +259,7 @@ public:
             context->gin_min_stride,
             num_qps, qp_depth - kFlushDepthReserve,
             context->num_gpu_timeout_cycles,
+            use_fast_group_exclusive,
             at::cuda::getCurrentCUDAStream()
         );
 

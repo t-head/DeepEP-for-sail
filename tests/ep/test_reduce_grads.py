@@ -38,7 +38,7 @@ def make_pattern(hidden: int, key: int) -> torch.Tensor:
     makes the expected value order-independent and lets the check use `torch.equal` rather
     than a tolerance.
 
-    Plain arithmetic rather than an RNG: it must come out bit-identical on every GPU,
+    Plain arithmetic rather than an RNG: it must come out bit-identical on every PPU,
     and RNG launch configs depend on device properties.
     """
     idx = torch.arange(hidden, dtype=torch.int64, device='cuda') + key

@@ -66,7 +66,7 @@ def get_nccl_comm_handle(group: dist.ProcessGroup, force_new_comm: bool = False)
         _storage[group] = NCCLCommHandle(backend._comm_ptr(), False)
         return _storage[group]
 
-    # For old PyTorch, we have to recreate a NCCL comm
+    # For old PyTorch, we have to recreate a PCCL comm
     nccl_unique_ids = [None, ] * group.size()
     dist.all_gather_object(nccl_unique_ids, _C.get_local_nccl_unique_id(), group)
     root_unique_id = nccl_unique_ids[0]

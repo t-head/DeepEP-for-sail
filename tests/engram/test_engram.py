@@ -49,7 +49,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     buffer.set_config(num_entries_per_layer, args.hidden,
                       args.num_tokens, args.num_entries_per_token, dtype, num_sf_packs)
 
-    # Write buffer: each rank writes its own local storages into the NCCL window
+    # Write buffer: each rank writes its own local storages into the PCCL window
     local_storages, sfs = [], [] if args.use_fp8 else None
     for num_entries in num_entries_per_layer:
         local_bf16 = torch.randn((num_entries, args.hidden), dtype=torch.bfloat16, device='cuda')
@@ -113,7 +113,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
         assert not args.skip_check, '--test-boundaries requires correctness checking'
         # 同一 buffer 跨分块阈值反复调用，同时验证零请求及每层 flush/reset。
         count = 0
-        for tokens in (0, 1, 7, 31, 32, 33, 64, 0, 32, 1, 33):
+        for tokens in (0, 1, 7, 31, 32, 33, 64, 128, 129, 512, 513, 0, 32, 1, 33):
             if tokens > args.num_tokens:
                 continue
             for invalid_mode in ('valid', 'sparse', 'all'):
@@ -144,8 +144,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                     count += 1
         dist_print(f' > 边界检查通过：{count} cases，host storage={args.use_cpu_rdma_storage}', once_in_node=True)
 
-        # 两种 tile specialization 必须分别预热后再 capture。
-        for tokens in (1, 33):
+        # 各 tile specialization 必须分别预热后再 capture。
+        for tokens in (1, 33, 129, 513):
             if tokens > args.num_tokens:
                 continue
             indices = gen_indices()[:, :tokens].contiguous()

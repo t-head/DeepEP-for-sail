@@ -30,7 +30,7 @@ namespace deep_ep::bucket {
 struct LsaTopology {
     bool is_switch = true;
     int num_rings = 1;
-    // Effective multi-ring link utilization relative to per-GPU aggregate ICN bandwidth (`<= 1.0`).
+    // Effective multi-ring link utilization relative to per-PPU aggregate ICN bandwidth (`<= 1.0`).
     float ring_bw_fraction = 1.0f;
     // Fraction of distinct peer pairs connected by at least one direct ICN link (`1.0` on switch).
     float direct_pair_density = 1.0f;

@@ -59,7 +59,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
             assert dst.data_ptr() == gathered.data_ptr()
             assert torch.equal(dst, reference)
 
-    # Check correctness with out-of-buffer inputs (pure NVLink only), mixed with an in-place one
+    # Check correctness with out-of-buffer inputs (pure ICN only), mixed with an in-place one
     if num_rdma_ranks == 1:
         for i in range(len(gathered_tensors)):
             references, srcs = [], []
@@ -120,7 +120,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
             for peer in range(num_ranks):
                 assert torch.all(dst[peer * shard_numel:(peer + 1) * shard_numel] == peer).item()
 
-    # Perf NCCL
+    # Perf PCCL
     shard_numel = perf_gathered.numel() // num_ranks
     src = perf_gathered[rank_idx * shard_numel:(rank_idx + 1) * shard_numel].normal_().add_(rank_idx)
     nccl_dst = torch.empty(perf_gathered.numel(), dtype=torch.float32, device='cuda')

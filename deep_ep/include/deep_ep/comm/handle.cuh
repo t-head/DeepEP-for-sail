@@ -30,7 +30,7 @@ struct PCCLGin {
         pccl_dev_comm(pccl_dev_comm), pccl_window(pccl_window),
         gin(pcclGin(pccl_dev_comm, qp_idx, resource_sharing_mode)),
         team_world(pcclTeamWorld(pccl_dev_comm)), team_lsa(pcclTeamLsa(pccl_dev_comm)), team_rail(pcclTeamRail(pccl_dev_comm)) {
-        // TODO: what if we only have 1 NVLink rank
+        // TODO: what if we only have 1 ICN rank
         lsa_base_ptr = reinterpret_cast<uint64_t>(pcclGetLsaPointer(pccl_window, 0, team_lsa.rank));
     }
 
@@ -48,7 +48,7 @@ struct PCCLGin {
         })
 
         IS_TEAM_RAIL({
-            // TODO(PCCL): some ranks may be connected by NVLink, e.g., "2 + 2 + 4"
+            // TODO(PCCL): some ranks may be connected by ICN, e.g., "2 + 2 + 4"
             return team_rail.rank == dst_rank_idx;
         })
     }
@@ -75,7 +75,7 @@ struct PCCLGin {
             if (not is_nvlink_accessible<team_t>(dst_rank_idx))
                 return nullptr;
 
-            // Translate into NVLink rank index
+            // Translate into ICN/LSA rank index
             const auto dst_nvl_rank_idx = kIsTeamLSA ?
                 dst_rank_idx : (dst_rank_idx - team_rail.rank * team_lsa.nRanks);
 
@@ -210,6 +210,108 @@ struct PCCLGin {
         });
     }
 
+#ifdef PCCL_GIN_HAS_GET_BATCH_WARP
+    template <typename team_t, typename segment_t = pcclGin_SegmentDevice>
+    __device__ __forceinline__
+    void get_batch_warp(const int& batch_size,
+                        const pcclWindow_t& remote_window, const int64_t& remote_offset,
+                        const pcclWindow_t& local_window, const int64_t& local_offset,
+                        const int64_t& num_bytes, const int& src_rank_idx,
+                        const int& extra_options = 0) const {
+        IS_TEAM_WORLD_RAIL({
+            gin.getBatchWarp(
+                TEAM_WORLD_RAIL(),
+                src_rank_idx,
+                batch_size,
+                remote_window, remote_offset,
+                local_window, local_offset,
+                num_bytes,
+                pcclGinOptFlagsDefault | extra_options,
+                segment_t()
+            );
+        });
+    }
+#endif
+
+#ifdef PCCL_GIN_HAS_GET_GROUP_WARP
+    template <typename team_t>
+    __device__ __forceinline__
+    bool get_group_warp_init(const pcclWindow_t* remote_windows, const int& num_remote_windows,
+                             const pcclWindow_t& local_window,
+                             const int64_t& num_bytes, const int& src_rank_idx,
+                             pcclGinGetGroupWarpState* state) const {
+        IS_TEAM_WORLD_RAIL({
+            return gin.getGroupWarpInit(
+                TEAM_WORLD_RAIL(),
+                src_rank_idx,
+                remote_windows, num_remote_windows,
+                local_window,
+                num_bytes,
+                state
+            );
+        });
+        return false;
+    }
+
+    __device__ __forceinline__
+    void get_group_warp_begin(pcclGinGetGroupWarpState* state,
+                              const int& total_count,
+                              const int& extra_options) const {
+        gin.getGroupWarpBegin(
+            state,
+            total_count,
+            pcclGinOptFlagsDefault | extra_options
+        );
+    }
+
+    __device__ __forceinline__
+    void get_group_warp_prepare(const pcclGinGetGroupWarpState* state, const int& ordinal,
+                                const pcclWindow_t& remote_window, const int64_t& remote_offset,
+                                const pcclWindow_t& local_window, const int64_t& local_offset,
+                                const int64_t& num_bytes) const {
+        gin.getGroupWarpPrepare(
+            state, ordinal,
+            remote_window, remote_offset,
+            local_window, local_offset,
+            num_bytes
+        );
+    }
+
+    __device__ __forceinline__
+    void get_group_warp_commit(const pcclGinGetGroupWarpState* state) const {
+        gin.getGroupWarpCommit(state);
+    }
+#endif
+
+#ifdef PCCL_GIN_HAS_GET_GROUP_EXCLUSIVE
+    static __device__ __forceinline__
+    void get_group_exclusive_reserve(pcclGinGetGroupWarpState* state,
+                                     const int& total_count,
+                                     const bool& with_flush) {
+        pcclGinGetGroupExclusiveReserveFast(state, total_count, with_flush);
+    }
+
+    static __device__ __forceinline__
+    void get_group_exclusive_prepare_dump(const pcclGinGetGroupWarpState* state) {
+        pcclGinGetGroupExclusivePrepareDumpFast(state);
+    }
+
+    static __device__ __forceinline__
+    void get_group_exclusive_commit(const pcclGinGetGroupWarpState* state,
+                                    const bool& rings_doorbell,
+                                    const bool& with_flush,
+                                    pcclGinRequest_t* out_request) {
+        pcclGinGetGroupExclusiveCommitFast(state, rings_doorbell, with_flush, out_request);
+    }
+
+    static __device__ __forceinline__
+    void get_group_prepare_fast(const pcclGinGetGroupWarpState* state, const int& ordinal,
+                                const pcclWindow_t& remote_window, const int64_t& remote_offset,
+                                const int64_t& local_offset) {
+        pcclGinGetGroupPrepareFast(state, ordinal, remote_window, remote_offset, local_offset);
+    }
+#endif
+
     template <typename coop_t = pcclCoopThread>
     __device__ __forceinline__
     void flush() const {
@@ -284,7 +386,7 @@ struct PCCLGin {
     void put(void* recv_sym_ptr, void* send_sym_ptr, const int64_t& num_bytes, const int& dst_rank_idx,
              const int& extra_options = 0,
              const remote_action_t& remote_action = remote_action_t()) const {
-        // NOTES: local or NVLink put will also go through NIC via this API
+        // NOTES: local or ICN put will also go through NIC via this API
         put<team_t>(recv_sym_ptr, pccl_window, reinterpret_cast<void*>(lsa_base_ptr), send_sym_ptr,
                     num_bytes, dst_rank_idx, extra_options, remote_action);
     }

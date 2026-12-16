@@ -215,7 +215,7 @@ def run_round(round_idx: int, groups: List[dist.ProcessGroup], physicals: List[T
 
         # Prepare independent reference data before the producer writes the inputs
         inputs, templates, guard_views = make_inputs(selected_arenas, group, op, dtype, exact, use_session)
-        # Periodically test direct external inputs on the supported pure NVLink all_gather path
+        # Periodically test direct external inputs on the supported pure ICN all_gather path
         external_input = op == 'all_gather' and not use_session and physical[0] == 1 and step % EXTERNAL_INPUT_PERIOD == 1
         case_details = (f'group={group_idx} ({physical[0]}x{physical[1]}), {op}/{precision}, dtype={dtype}, '
                         f'bytes={[t.nbytes for t in templates]}, SM={num_sms}, scale={scale}, exact={exact}, packed={packed}, '

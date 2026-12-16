@@ -318,7 +318,7 @@ __device__ __forceinline__ void lsa_reduce_buckets_ring(
     constexpr int kNumPeers = kNumRanks - 1;
     constexpr int64_t kNumStepBytes = kNumBlocksPerStep * kNumBulkBytes;
     // Keep all SMs on rank_idx accessing peers in the same rank-rotated permutation order
-    // (r -> r+1, r+2, ...): at any instant every GPU pairs 1-to-1 with a distinct peer,
+    // (r -> r+1, r+2, ...): at any instant every PPU pairs 1-to-1 with a distinct peer,
     // avoiding multi-sender ICN/L2 incast across SMs.
     int8_t* const* sm_peers = lsa_peers;
 

@@ -313,7 +313,7 @@ public:
         return {dsts, event, num_sms};
     }
 
-    // In-place without `dsts`, otherwise `srcs` can be out of the storage (pure NVLink only)
+    // In-place without `dsts`, otherwise `srcs` can be out of the storage (pure ICN only)
     pybind11::tuple all_gather(
         const std::vector<torch::Tensor>& srcs,
         const std::vector<torch::Tensor>& dsts,

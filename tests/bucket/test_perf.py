@@ -59,7 +59,7 @@ def measure(fn: Callable[[], Any], group: dist.ProcessGroup, flush: torch.Tensor
         fn()
     torch.cuda.synchronize()
 
-    # Align GPU starts without exposing CPU barrier-release skew or host submission gaps.
+    # Align PPU starts without exposing CPU barrier-release skew or host submission gaps.
     start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
     end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
     barrier_works = []
@@ -160,7 +160,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace, profil
         if rank_idx == 0:
             print(f' > Case: {op}, requested={num_bytes}, bucket_bytes={sizes}, precision={precision}', flush=True)
 
-        # Perf NCCL
+        # Perf PCCL
         inputs = [torch.zeros(size // torch.float32.itemsize, dtype=torch.float32, device='cuda') for size in sizes]
         outputs = [torch.empty_like(src) if op != 'reduce_scatter' else
                    torch.empty(src.numel() // num_ranks, dtype=src.dtype, device='cuda') for src in inputs]

@@ -295,7 +295,7 @@ class EPBuffer(BufferBase):
         self.prefer_overlap_with_compute = prefer_overlap_with_compute
         self.deterministic = deterministic
 
-        # Create NCCL comm handle
+        # Create PCCL comm handle
         self.nccl_comm_handle = comm.get_nccl_comm_handle(group)
 
         # Calculate buffer size (already 2 MB-aligned from hint functions / calculate_ep_buffer_size)
@@ -498,10 +498,10 @@ class EPBuffer(BufferBase):
             if self.num_rdma_ranks > 1:
                 sm_write += 1 / num_expected_topk
 
-            # Issue NVLink
+            # Issue ICN
             sm_write += self.num_nvlink_ranks / self.num_ranks
 
-            # NVLink and RDMA traffic
+            # ICN and RDMA traffic
             nvlink_traffic += self.num_nvlink_ranks / self.num_ranks * (1 - 1 / self.num_nvlink_ranks)  # Except local bypass
             rdma_traffic += (self.num_ranks - self.num_nvlink_ranks) / self.num_ranks
 
@@ -846,7 +846,7 @@ class EPBuffer(BufferBase):
     @weak_lru(maxsize=None)
     def lb_get_theoretical_num_sms(self) -> int:
         """Estimate the LB SM count from bandwidths, rounded up to a multiple of 2."""
-        # Budget both reading expert weights from HBM and writing them onto NVLink.
+        # Budget both reading expert weights from HBM and writing them onto ICN.
         # Use the bandwidth budget independently of the redundancy mapping: ring traffic
         # or rank skew can hit a link bottleneck before using all of this SM capacity.
         nvlink_gbs = get_nvlink_gbs()

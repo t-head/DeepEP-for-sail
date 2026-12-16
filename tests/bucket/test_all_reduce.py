@@ -67,7 +67,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
         dist_print(' > Correctness check passed', once_in_node=True)
     dist_print(once_in_node=True)
 
-    # Perf NCCL
+    # Perf PCCL
     torch.manual_seed(rank_idx)
     nccl_input = torch.randn_like(perf_src)
 

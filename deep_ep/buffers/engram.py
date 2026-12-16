@@ -82,7 +82,7 @@ class EngramBuffer(BufferBase):
         # register only GDAKI backend to accelerate init
         with EnvOverride([
             ('NCCL_GIN_TYPE', '3', True),
-            # TODO: Configure RD atomics through NCCL devComm config when supported.
+            # TODO: Configure RD atomics through PCCL devComm config when supported.
             ('NCCL_GIN_GDAKI_MAX_QP_RD_ATOMIC', '8', restrict_rd_atomic),
         ]):
             self.nccl_comm_handle = comm.get_nccl_comm_handle(group, force_new_comm=True)

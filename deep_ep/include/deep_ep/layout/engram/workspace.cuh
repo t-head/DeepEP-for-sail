@@ -23,8 +23,20 @@ EP_STATIC_ASSERT(sizeof(EngramWorkspace) <= kNumMaxSignalBytes, "Too many signal
 
 __forceinline__ __device__ __host__ constexpr int get_engram_tokens_per_tile(int tokens) {
     EP_UNIFIED_ASSERT(tokens >= 0);
-    // Small batches otherwise activate only one GIN context per peer.
-    return tokens <= 32 ? 1 : 32;
+    // Scale tile granularity smoothly so small and medium batches keep enough active
+    // tiles across QPs and peer warps without a 32 -> 64 token parallelism cliff.
+    if (tokens <= 32)
+        return 1;
+    if (tokens <= 128)
+        return 4;
+    if (tokens <= 512)
+        return 16;
+    return 32;
+}
+
+__forceinline__ __device__ __host__ constexpr bool is_valid_engram_tokens_per_tile(int tokens_per_tile) {
+    return tokens_per_tile == 1 or tokens_per_tile == 4 or
+           tokens_per_tile == 16 or tokens_per_tile == 32;
 }
 
 __forceinline__ __device__ __host__ constexpr int get_engram_token_tiles(int tokens) {
@@ -74,6 +86,127 @@ __forceinline__ __device__ __host__ constexpr EngramSFLayout get_engram_sf_layou
             math::checked_mul(columns, column_major ? hidden_stride : tokens), columns};
 }
 
+struct EngramIssueWarpConfig {
+    static constexpr int kMaxWarpsPerBlock = 32;
+    static constexpr int kMaxCtaExclusiveWarpsPerPeerContext = 16;
+    static constexpr int kMaxSharedWarpsPerPeerContext = 4;
+    // Fast CTA-exclusive path targets up to 16 issue warps/SM (512 threads/SM) with 1 CTA/QP;
+    // generic thread-level fallback (stock PCCL / TROCE / multi-segment) keeps <= 8 issue
+    // warps/SM and <= 4 warps/QP across distinct SMs to avoid intra-CTA atomicCAS livelock.
+    static constexpr int kPreferredCtaExclusiveWarpsPerSM = 16;
+    static constexpr int kPreferredSharedWarpsPerSM = 8;
+
+    int num_blocks;
+    int num_issue_warps_per_sm;
+    int warps_per_peer_context;
+    bool cta_exclusive;
+};
+
+__forceinline__ __device__ __host__ constexpr int floor_pow2(int x) {
+    int p = 1;
+    while (p * 2 <= x)
+        p *= 2;
+    return p;
+}
+
+__forceinline__ __device__ __host__ constexpr EngramIssueWarpConfig get_engram_issue_warp_config(
+    int num_sms, int num_peer_contexts, int num_sf_warps_per_sm,
+    int num_qps = 1, int num_token_tiles = EngramIssueWarpConfig::kMaxCtaExclusiveWarpsPerPeerContext,
+    bool allow_cta_exclusive = false) {
+    EP_UNIFIED_ASSERT(num_sms > 0 and num_peer_contexts > 0 and
+                      num_peer_contexts <= EngramWorkspace::kNumMaxPeerContexts);
+    EP_UNIFIED_ASSERT(num_sf_warps_per_sm >= 0 and
+                      num_sf_warps_per_sm < EngramIssueWarpConfig::kMaxWarpsPerBlock);
+    EP_UNIFIED_ASSERT(num_qps > 0 and num_token_tiles >= 0);
+    const int max_issue_warps_per_sm = EngramIssueWarpConfig::kMaxWarpsPerBlock - num_sf_warps_per_sm;
+    const int min_issue_warps_per_sm = math::constexpr_ceil_div(num_peer_contexts, num_sms);
+    EP_UNIFIED_ASSERT(min_issue_warps_per_sm <= max_issue_warps_per_sm);
+
+    if (allow_cta_exclusive) {
+        const int preferred_warps_per_sm =
+            EngramIssueWarpConfig::kPreferredCtaExclusiveWarpsPerSM < max_issue_warps_per_sm
+            ? EngramIssueWarpConfig::kPreferredCtaExclusiveWarpsPerSM : max_issue_warps_per_sm;
+        const int preferred_total_issue_warps = num_sms * preferred_warps_per_sm;
+        const int max_warps_per_qp =
+            EngramIssueWarpConfig::kMaxCtaExclusiveWarpsPerPeerContext < max_issue_warps_per_sm
+            ? EngramIssueWarpConfig::kMaxCtaExclusiveWarpsPerPeerContext : max_issue_warps_per_sm;
+        const int hw_warps_per_qp = preferred_total_issue_warps / num_peer_contexts;
+        const int max_tiles_per_qp = num_token_tiles > 0
+            ? math::constexpr_ceil_div(num_token_tiles, num_qps) : 1;
+
+        int raw_warps_per_qp = hw_warps_per_qp < max_tiles_per_qp ? hw_warps_per_qp : max_tiles_per_qp;
+        if (raw_warps_per_qp < 1)
+            raw_warps_per_qp = 1;
+        else if (raw_warps_per_qp > max_warps_per_qp)
+            raw_warps_per_qp = max_warps_per_qp;
+        // Quantize to a power of two (1, 2, 4, 8, 16) to bound JIT specialization count.
+        const int warps_per_peer_context = floor_pow2(raw_warps_per_qp);
+
+        if (warps_per_peer_context >= 2 or num_peer_contexts <= num_sms) {
+            const int num_blocks =
+                (num_sf_warps_per_sm > 0 and num_peer_contexts < num_sms) ? num_sms : num_peer_contexts;
+            return {num_blocks, warps_per_peer_context, warps_per_peer_context, true};
+        }
+        return {num_sms, min_issue_warps_per_sm, 1, false};
+    }
+
+    const int preferred_warps_per_sm =
+        EngramIssueWarpConfig::kPreferredSharedWarpsPerSM < max_issue_warps_per_sm
+        ? EngramIssueWarpConfig::kPreferredSharedWarpsPerSM : max_issue_warps_per_sm;
+    const int preferred_total_issue_warps = num_sms * preferred_warps_per_sm;
+    int warps_per_peer_context = preferred_total_issue_warps / num_peer_contexts;
+    if (warps_per_peer_context < 1)
+        warps_per_peer_context = 1;
+    else if (warps_per_peer_context > EngramIssueWarpConfig::kMaxSharedWarpsPerPeerContext)
+        warps_per_peer_context = EngramIssueWarpConfig::kMaxSharedWarpsPerPeerContext;
+
+    const int num_issue_warps_per_sm = math::constexpr_ceil_div(
+        num_peer_contexts * warps_per_peer_context, num_sms);
+    EP_UNIFIED_ASSERT(num_issue_warps_per_sm >= min_issue_warps_per_sm and
+                      num_issue_warps_per_sm <= max_issue_warps_per_sm);
+    return {num_sms, num_issue_warps_per_sm, warps_per_peer_context, false};
+}
+
+__forceinline__ __device__ __host__ constexpr int constexpr_gcd(int a, int b) {
+    while (b != 0) {
+        const int r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+// Map (sm_idx, warp_idx) to a global issue warp index in [0, num_active_issue_warps).
+// When gcd(kNumSMs, kNumPeerContexts) > 1 (e.g. power-of-two SM counts), striding by
+// kNumSMs alone aliases multiple warps on the same SM onto the same QP; rotating each
+// QP-warp wave by its wave index is an exact bijection that spreads warps on every SM
+// across distinct QPs with zero extra arithmetic when kNumSMs and kNumPeerContexts are coprime.
+template <int kNumSMs, int kNumPeerContexts>
+__forceinline__ __device__ __host__ constexpr int map_engram_issue_warp_idx(
+    int sm_idx, int warp_idx, int num_active_issue_warps) {
+    const int raw_idx = warp_idx * kNumSMs + sm_idx;
+    if (raw_idx >= num_active_issue_warps)
+        return raw_idx;
+    if constexpr (constexpr_gcd(kNumSMs, kNumPeerContexts) > 1) {
+        const int qp_warp = raw_idx / kNumPeerContexts;
+        const int peer_ctx = (raw_idx % kNumPeerContexts + qp_warp) % kNumPeerContexts;
+        return qp_warp * kNumPeerContexts + peer_ctx;
+    }
+    return raw_idx;
+}
+
+// Choose the smallest power-of-two warp-aligned block size covering all active QPs
+// (clamped to max_threads_per_block) to minimize SM occupancy during wait polling
+// while keeping the JIT specialization count bounded.
+__forceinline__ __device__ __host__ constexpr int get_engram_wait_threads(
+    int num_active_peer_contexts, int max_threads_per_block) {
+    EP_UNIFIED_ASSERT(num_active_peer_contexts > 0 and max_threads_per_block >= 32);
+    int threads = 32;
+    while (threads < num_active_peer_contexts and threads * 2 <= max_threads_per_block)
+        threads *= 2;
+    return threads;
+}
+
 // Issue warps interleave contexts within each peer's round-robin token-tile assignment.
 template <int kNumRDMAPeers, int kNumGinContexts, int kNumIssueWarps>
 struct EngramIssueWarpLayout {
@@ -101,9 +234,9 @@ struct EngramIssueWarpLayout {
 };
 
 // The Engram buffer layout.
-// The GPU segment gives each layer a fixed-size region in one receive buffer:
+// The PPU segment gives each layer a fixed-size region in one receive buffer:
 //   [layer 0: num_max_tokens * num_entries_per_token entries] ... [layer (L - 1): ...]
-// Each rank's CPU/GPU RDMA storage shard packs the per-layer storages back-to-back:
+// Each rank's CPU/PPU RDMA storage shard packs the per-layer storages back-to-back:
 //   [layer 0: entries of layer 0] ... [layer (L - 1): entries of layer (L - 1)]
 template <int kNumRanks, int kNumSFShards, int kHiddenBytes, int kEntriesPerToken, int... kEntriesPack>
 struct EngramLayout {

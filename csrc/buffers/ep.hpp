@@ -79,7 +79,7 @@ public:
 
         const auto num_gpu_buffer_bytes = math::checked_add(num_buffer_bytes, num_lb_buffer_bytes);
 
-        // Workspace is aligned to 2 MB so that it sits cleanly at the front of the GPU segment
+        // Workspace is aligned to 2 MB so that it sits cleanly at the front of the PPU segment
         const auto num_workspace_bytes = math::align<int64_t>(
             layout::EPWorkspaceLayout::get_num_bytes(), kNumAllocationAlignmentBytes);
 
@@ -123,7 +123,7 @@ public:
     void destroy() override {
         EP_HOST_ASSERT(not destroyed);
 
-        // Finish all works on all GPUs
+        // Finish all works on all PPUs
         comm::barrier(*context, context->barrier_signals, at::cuda::getCurrentCUDAStream(),
                       context->num_gpu_timeout_cycles, true, true);
 
@@ -610,7 +610,7 @@ public:
                 num_recv_tokens_per_expert_list = cached_num_recv_tokens_per_expert_list.value();
                 num_expanded_tokens = cached_num_expanded_tokens.value();
             } else if (do_cpu_sync) {
-                // In dispatch, CPU will busy-wait until GPU receive tensor size metadata from other ranks, which can be quite long.
+                // In dispatch, CPU will busy-wait until PPU receives tensor size metadata from other ranks, which can be quite long.
                 // If users of DeepEP need to execute other Python code on other threads, such as KV transfer, their code will get stuck due to GIL
                 // unless we release GIL here.
                 pybind11::gil_scoped_release release;

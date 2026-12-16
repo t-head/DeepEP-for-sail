@@ -189,7 +189,7 @@ Context::Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& share
         symmetric_memory.reset();
     });
 
-    // Now we know the NVLink domain size
+    // Now we know the ICN/LSA domain size
     pcclTeam_t lsaTeam = pcclTeamLsa(comm);
     num_nvl_ranks = lsaTeam.nRanks, nvl_rank_idx = lsaTeam.rank;
     EP_HOST_ASSERT(num_nvl_ranks > 0);

@@ -41,7 +41,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
                f' > #Bytes: {args.num_bytes}\n',
                once_in_node=True)
 
-    # Check correctness against NCCL
+    # Check correctness against PCCL
     torch.manual_seed(rank_idx)
 
     # Construct all-gather src and dst buffer (multi-dimensional sources)

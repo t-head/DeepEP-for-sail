@@ -56,7 +56,7 @@ def make_blob(global_expert_idx: int, num_bytes: int, payload_idx: int) -> torch
     A blob pushed from the wrong expert, or into the wrong payload, therefore differs at
     every byte from the expected one rather than at a lucky few.
 
-    Plain arithmetic rather than an RNG: it must come out bit-identical on every GPU,
+    Plain arithmetic rather than an RNG: it must come out bit-identical on every PPU,
     and RNG launch configs depend on device properties.
     """
     key = global_expert_idx * NUM_PAYLOADS + payload_idx
