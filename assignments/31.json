@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 341355176,
+    "base_ref": "main",
+    "head_sha": "21fe9d92ef58553d6412c1c5c3023cc6363fb5ad",
+    "input_fingerprint": "65a697d8a85a4ba4fb7b4b917be2776fefc643963c769bb8ca9d24ff077ed28a",
+    "omitted_patches": [],
+    "pr_number": 31,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": "Changed `.github/skills/deepep-review-assignment/modules.json` updates reviewer/maintainer identity entries for `v1-low-latency` and `v1-direct-ll`, which is module-catalog and review-routing policy data owned by `workflow` rather than communication/runtime/provider code. Primary scope is review assignment configuration behavior (who can be requested/required), with no independent implementation change in V1 LL or direct-LL features."
+    },
+    "run_number": 86
+  },
+  "pending_run_id": 49767075502,
+  "reviewers": {
+    "workflow": 340404662
+  }
+}
