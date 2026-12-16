@@ -560,6 +560,7 @@ jobs:
           digest=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py selection "$DAILY_PROFILE" "$root/cache/case-groups")
           [[ $digest =~ ^[a-f0-9]{64}$ ]]
           echo "groups_sha256=$digest" >> "$GITHUB_OUTPUT"
+          echo "GROUPS_SHA256: $digest"
           echo "Published Case selection ($digest) for wheel artifact $BUILD_ARTIFACT_ID."
 
   daily-hardware:

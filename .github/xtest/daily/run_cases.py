@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -192,6 +193,15 @@ def atomic_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def verify_reader_access(path, regular_file=False):
+    # NAS consumers may have a different UID and group. Never relax permissions
+    # on private logs; only apply this check to the publication paths.
+    if os.name == 'posix':
+        required = 0o004 if regular_file else 0o005
+        if stat.S_IMODE(path.stat().st_mode) & required != required:
+            raise ValueError(f'NAS publication path is not readable by the collector: {path.name}')
+
+
 def read_selection(root, digest):
     if not re.fullmatch(r'[0-9a-f]{64}', digest):
         raise ValueError('invalid staged selection digest')
@@ -199,6 +209,8 @@ def read_selection(root, digest):
     path = directory / 'selection.json'
     if directory.is_symlink() or path.is_symlink() or set(directory.iterdir()) != {path} or not path.is_file():
         raise ValueError('invalid staged selection tree')
+    verify_reader_access(directory)
+    verify_reader_access(path, regular_file=True)
     raw = path.read_bytes()
     if selection_digest(raw) != digest:
         raise ValueError('staged DeepEP Case selection differs')
@@ -235,6 +247,8 @@ def verify_selection_identity(value):
 def verify_summary(path, group, value, digest):
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError(f'{group["id"]}: missing or invalid NAS summary file')
+    verify_reader_access(path.parent)
+    verify_reader_access(path, regular_file=True)
     raw = path.read_bytes()
     report = json.loads(raw)
     for key in ('plan', 'suite', 'platform', 'nodes', 'cards_per_node', 'definition_sha256', 'suite_revision'):
@@ -423,11 +437,16 @@ def main():
     if args.command == 'selection':
         value = selection(args.profile, os.environ['BUILD_ARTIFACT_ID'], os.environ['DEEPEP_REVISION'],
                           os.environ['EXPECTED_WHEEL_SHA256'], os.environ['DAILY_MATRIX'])
-        print(stage_selection(value, args.cache))
+        digest = stage_selection(value, args.cache)
+        for parent in (args.cache.parent.parent, args.cache.parent, args.cache):
+            verify_reader_access(parent)
+        verify_selection_identity(read_selection(args.cache, digest))
+        print(digest)
         return 0
     if args.command == 'reconcile':
         value = read_selection(args.cache, args.digest)
         verify_selection_identity(value)
+        verify_reader_access(args.results)
         receipt = reconcile(args.results, value, args.digest, args.group)
         if args.output:
             atomic_json(args.output, receipt)
