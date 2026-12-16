@@ -11,6 +11,7 @@
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
 #include <deep_ep/common/math.cuh>
+#include <deep_ep/layout/pp/workspace.cuh>
 
 #include "../comm/api.hpp"
 #include "../../runtime/jit.hpp"
@@ -19,8 +20,22 @@
 namespace deep_ep::pp {
 
 static int get_num_qps(const comm::Context& context) {
-    const auto num_qps = std::min(2, context.num_allocated_qps);
-    return num_qps;
+    return std::min(layout::PPSignals::kNumMaxQPs, context.num_allocated_qps);
+}
+
+static int get_recv_signal_context_idx(const comm::Context& context, const int& num_qps) {
+    // Use a dedicated release-signal context when allocated so send and recv never share a QP
+    // context across concurrent streams; otherwise share context 0 with GPU-scoped GIN locking.
+    return context.num_allocated_qps > num_qps ? num_qps : 0;
+}
+
+static int get_num_warps() {
+    // Multi-warp 512B bulk copy saturates local HBM bandwidth across both full-chip and
+    // low-SM launches; bounded by device max threads per block.
+    const int max_warps = runtime::get()->device.get_max_threads_per_block() / 32;
+    const int num_warps = std::min(32, max_warps);
+    EP_HOST_ASSERT(num_warps > 0);
+    return num_warps;
 }
 
 static void launch_pp_send(
@@ -30,11 +45,12 @@ static void launch_pp_send(
     const int64_t& num_max_tensor_bytes, const int& num_max_inflight_tensors,
     const int& num_sms,
     const at::cuda::CUDAStream& stream) {
-    constexpr int kNumThreads = 32;
+    const auto num_warps = get_num_warps();
+    const auto num_threads = num_warps * 32;
     const auto num_qps = get_num_qps(context);
-    // Plain warp copies do not use shared memory.
-    const int num_smem_bytes = 0;
+    const bool dedicated_recv_ctx = get_recv_signal_context_idx(context, num_qps) != 0;
     EP_HOST_ASSERT(num_sms > 0 and num_sms <= runtime::get()->device.get_num_sms());
+    const auto effective_num_sms = layout::get_pp_effective_num_sms(num_x_bytes, num_warps, num_sms);
 
     // Compile
     const auto kernel = runtime::get()->compile("pp_send", fmt::format(R"(
@@ -43,20 +59,21 @@ static void launch_pp_send(
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_ep::pp::pp_send_impl<{}, {}, {}, {}, {}>);
 }}
-)", num_sms, context.num_ranks, num_smem_bytes, num_qps, context.num_gpu_timeout_cycles));
+)", num_warps, context.num_ranks, num_qps, dedicated_recv_ctx ? "true" : "false",
+    context.num_gpu_timeout_cycles));
 
     // Launch
     const auto options = runtime::LaunchOptions {
         .stream = stream,
-        .num_smem_bytes = num_smem_bytes,
-        .grid_dim = dim3(num_sms, 1, 1),
-        .block_dim = dim3(kNumThreads, 1, 1),
-        .cooperative = true,
+        .num_smem_bytes = 0,
+        .grid_dim = dim3(effective_num_sms, 1, 1),
+        .block_dim = dim3(num_threads, 1, 1),
+        .cooperative = false,
     };
     const profiler::hgtx_range range([&] {
-        return fmt::format("[deepep]r:{} w:{} d:{} nb:{} mb:{} mi:{} q:{}",
+        return fmt::format("[deepep]r:{} w:{} d:{} nb:{} mb:{} mi:{} q:{} s:{}",
                            context.rank_idx, context.num_ranks, dst_rank_idx, num_x_bytes,
-                           num_max_tensor_bytes, num_max_inflight_tensors, num_qps);
+                           num_max_tensor_bytes, num_max_inflight_tensors, num_qps, effective_num_sms);
     }, options);
     runtime::get()->launch(
         kernel, options,
@@ -75,11 +92,12 @@ static void launch_pp_recv(
     const int64_t& num_max_tensor_bytes, const int& num_max_inflight_tensors,
     const int& num_sms,
     const at::cuda::CUDAStream& stream) {
-    constexpr int kNumThreads = 32;
+    const auto num_warps = get_num_warps();
+    const auto num_threads = num_warps * 32;
     const auto num_qps = get_num_qps(context);
-    // Plain warp copies do not use shared memory.
-    const int num_smem_bytes = 0;
+    const auto recv_signal_ctx = get_recv_signal_context_idx(context, num_qps);
     EP_HOST_ASSERT(num_sms > 0 and num_sms <= runtime::get()->device.get_num_sms());
+    const auto effective_num_sms = layout::get_pp_effective_num_sms(num_x_bytes, num_warps, num_sms);
 
     // Compile
     const auto kernel = runtime::get()->compile("pp_recv", fmt::format(R"(
@@ -88,20 +106,20 @@ static void launch_pp_recv(
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_ep::pp::pp_recv_impl<{}, {}, {}, {}, {}>);
 }}
-)", num_sms, context.num_ranks, num_smem_bytes, num_qps, context.num_gpu_timeout_cycles));
+)", num_warps, context.num_ranks, num_qps, recv_signal_ctx, context.num_gpu_timeout_cycles));
 
     // Launch
     const auto options = runtime::LaunchOptions {
         .stream = stream,
-        .num_smem_bytes = num_smem_bytes,
-        .grid_dim = dim3(num_sms, 1, 1),
-        .block_dim = dim3(kNumThreads, 1, 1),
-        .cooperative = true,
+        .num_smem_bytes = 0,
+        .grid_dim = dim3(effective_num_sms, 1, 1),
+        .block_dim = dim3(num_threads, 1, 1),
+        .cooperative = false,
     };
     const profiler::hgtx_range range([&] {
-        return fmt::format("[deepep]r:{} w:{} s:{} nb:{} mb:{} mi:{} q:{}",
+        return fmt::format("[deepep]r:{} w:{} s:{} nb:{} mb:{} mi:{} q:{} sm:{}",
                            context.rank_idx, context.num_ranks, src_rank_idx, num_x_bytes,
-                           num_max_tensor_bytes, num_max_inflight_tensors, num_qps);
+                           num_max_tensor_bytes, num_max_inflight_tensors, num_qps, effective_num_sms);
     }, options);
     runtime::get()->launch(
         kernel, options,

@@ -141,6 +141,48 @@ struct PCCLGin {
         red_add_rel<team_t>(sym_ptr, delta, dst_rank_idx, extra_options);
     }
 
+    // Single-writer ordered payload + progress notification on the same GIN QP.
+    // Both payload and signal traverse the same NIC QP (including intra-node peers) so
+    // the NIC orders payload before signal asynchronously without stalling on `flush()`.
+    // Uses absolute flush-write SET on TROCE and additive VA signal on other backends.
+    template <typename team_t, typename dtype_t>
+    __device__ __forceinline__
+    void put_with_progress(void* recv_sym_ptr, void* send_sym_ptr, const int64_t& num_bytes,
+                           dtype_t* signal_sym_ptr, const dtype_t& delta, const dtype_t& sequence,
+                           const int& dst_rank_idx, const int& extra_options = 0) const {
+        EP_DEVICE_ASSERT((not std::is_same_v<team_t, pcclTeamTagLsa>));
+        EP_DEVICE_ASSERT((std::is_same_v<dtype_t, int64_t>) or (std::is_same_v<dtype_t, uint64_t>));
+#if defined(PCCLX_GIN_TROCE_ENABLE) && PCCLX_GIN_TROCE_ENABLE
+        if (gin._ginBackend == PCCLX_NET_DEVICE_GIN_TROCE) {
+            const auto remote_action = pcclxGin_VASignalSet(
+                pccl_window, get_sym_offset(signal_sym_ptr), static_cast<uint64_t>(sequence));
+            if (num_bytes > 0) {
+                put<team_t>(recv_sym_ptr, send_sym_ptr, num_bytes, dst_rank_idx, extra_options, remote_action);
+            } else {
+                IS_TEAM_WORLD_RAIL({
+                    gin.signal(TEAM_WORLD_RAIL(), dst_rank_idx, remote_action,
+                               pcclCoopThread(), pcclGin_None(),
+                               hggc::thread_scope_thread, hggc::thread_scope_device,
+                               pcclGinOptFlagsDefault | extra_options);
+                });
+            }
+            return;
+        }
+#endif
+        const auto remote_action = pcclGin_VASignalAdd(
+            pccl_window, get_sym_offset(signal_sym_ptr), static_cast<uint64_t>(delta));
+        if (num_bytes > 0) {
+            put<team_t>(recv_sym_ptr, send_sym_ptr, num_bytes, dst_rank_idx, extra_options, remote_action);
+        } else {
+            IS_TEAM_WORLD_RAIL({
+                gin.signal(TEAM_WORLD_RAIL(), dst_rank_idx, remote_action,
+                           pcclCoopThread(), pcclGin_None(),
+                           hggc::thread_scope_thread, hggc::thread_scope_device,
+                           pcclGinOptFlagsDefault | extra_options);
+            });
+        }
+    }
+
     __device__ __forceinline__
     void wait(pcclGinRequest_t& request,
               const hggc::memory_order order = hggc::memory_order_acquire) const {

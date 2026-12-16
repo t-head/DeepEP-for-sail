@@ -24,12 +24,31 @@ __forceinline__ __device__ __host__ constexpr int64_t get_pp_slot_offset(
 
 // Pipeline-parallel send/recv state, indexed by the ring direction
 struct alignas(kNumRDMAAlignmentBytes) PPSignals {
+    static constexpr int kNumMaxQPs = 2;
+    static constexpr int kCopyUnroll = 4;
+    static constexpr int64_t kCopyBulkAlignBytes = 512;
+
     BarrierSignals barrier;
     int64_t send_count[2] = {};
     int64_t recv_count[2] = {};
-    int64_t arrival[2][2] = {};  // Ring direction, QP index
+    int64_t arrival[2][kNumMaxQPs] = {};  // Ring direction, QP index
     int64_t release[2] = {};
+    int send_done[2] = {};       // Per-direction CTA completion counter (non-cooperative send)
+    int recv_done[2] = {};       // Per-direction CTA completion counter (non-cooperative recv)
 };
 EP_STATIC_ASSERT(sizeof(PPSignals) <= kNumMaxSignalBytes, "Too many signals");
+
+// Derive active CTA count from transfer bytes and warp-wave granularity so small tensors avoid
+// idle CTAs, cross-CTA atomic contention, and unnecessary SM occupancy.
+__forceinline__ __device__ __host__ constexpr int get_pp_effective_num_sms(
+    int64_t num_x_bytes, int num_warps, int max_sms) {
+    EP_UNIFIED_ASSERT(num_x_bytes > 0 and num_warps > 0 and max_sms > 0);
+    const int64_t min_bytes_per_cta =
+        static_cast<int64_t>(num_warps) * PPSignals::kCopyUnroll * PPSignals::kCopyBulkAlignBytes;
+    const int64_t needed_sms = math::constexpr_ceil_div(num_x_bytes, min_bytes_per_cta);
+    if (needed_sms < 1)
+        return 1;
+    return needed_sms > max_sms ? max_sms : static_cast<int>(needed_sms);
+}
 
 }  // namespace deep_ep::layout

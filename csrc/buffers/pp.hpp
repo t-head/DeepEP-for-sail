@@ -53,8 +53,11 @@ public:
         const auto num_workspace_bytes = math::align<int64_t>(
             sizeof(layout::PPSignals),
             kNumAllocationAlignmentBytes);
-        const auto [num_rdma_ranks, _] = comm::get_physical_domain_size(pccl_comm);
-        const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : kNumMaxQPs / num_rdma_ranks;
+        // Allocate up to `kNumMaxQPs` send contexts plus 1 dedicated release-signal context so
+        // multi-port/LAG NICs saturate all ports even inside a single LSA domain while keeping
+        // send and recv GIN contexts disjoint across concurrent streams (and never over-allocating).
+        const int max_qps_per_rank = std::max(1, kNumMaxQPs / num_ranks);
+        const auto num_allocated_qps = std::min(layout::PPSignals::kNumMaxQPs + 1, max_qps_per_rank);
         context = std::make_shared<comm::Context>(
             pccl_comm, symmetric::shared_comm_t{}, num_ranks, rank_idx,
             num_workspace_bytes, num_storage_bytes, 0, true,
