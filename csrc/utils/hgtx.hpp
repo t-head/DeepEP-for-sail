@@ -21,11 +21,12 @@ inline bool enabled() {
 // t/k/e/h/r/w: tokens/top-k/experts/hidden/rank/world.
 // so/su: scale-out/up ranks; eb/hb/sf: element bytes/hidden bytes/scale packs.
 // mt/a/q/ch: token capacity/expert alignment/QPs/channels.
-// ca/dt/cs/nv: cached/deterministic/CPU sync/scale-up NVLink.
+// ca/cs/nv/zp: cached/CPU sync/scale-up NVLink/zero padding.
 // nw/dw/ow/uw/fw: notify/dispatch/scale-out/scale-up/forward warps; ui: update interval.
 // ex/mr/tw/b0/b1: expanded/multiple reduction/top-k weights/bias 0/bias 1.
 // tc: timeout cycles; s/d/nb/mb/mi: source/destination/bytes/max tensor bytes/max inflight.
-// er: entries per rank; n/x: notification peers/value.
+// et: entries per token; rr/nr: RDMA/NVLink ranks; bk/cx/bf: buckets/context/BF16 transport.
+// le/re/wn: local experts/redundant experts/weights.
 // b/nt/smem/cl/co/pd: blocks (grid x)/threads/dynamic shared bytes/cluster/cooperative/PDL.
 class hgtx_range final {
 public:
@@ -38,13 +39,14 @@ public:
         }
     }
 
-    template <typename MakeMessage, typename LaunchArgs>
-    hgtx_range(MakeMessage&& make_message, const LaunchArgs& launch):
+    // `launch` is a `runtime::LaunchOptions`; its launch geometry is appended to the label.
+    template <typename MakeMessage, typename LaunchOptions>
+    hgtx_range(MakeMessage&& make_message, const LaunchOptions& launch):
         hgtx_range([&] {
             return fmt::format("{} b:{} nt:{} smem:{} cl:{} co:{} pd:{}",
-                               make_message(), launch.grid_dim.first,
-                               launch.num_threads, launch.smem_size, launch.cluster_dim,
-                               launch.cooperative, launch.pdl_enabled);
+                               make_message(), launch.grid_dim.x,
+                               launch.block_dim.x, launch.num_smem_bytes, launch.cluster_dim.x,
+                               launch.cooperative, launch.enable_pdl);
         }) {}
 
     ~hgtx_range() {

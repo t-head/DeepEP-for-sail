@@ -5,7 +5,7 @@
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
 
-namespace deep_ep::elastic::ptx {
+namespace deep_ep::ptx {
 
 // Keep the barrier size and alignment consistent across host and device.
 struct alignas(8) mbarrier { uint64_t __placeholder; };
@@ -66,14 +66,14 @@ __forceinline__ __device__ void tma_store_wait() {
     __threadfence();
 }
 
-enum TMACacheHint: int64_t {
+enum L2CacheHint: int64_t {
     kEvictFirst = 0x12f0000000000000ll,
     kEvictNormal = 0x1000000000000000ll
 };
 
 __forceinline__ __device__ void cp_async_ca_warp(
     const void* dst_ptr, const void* src_ptr, mbarrier* ptr, const int& num_bytes,
-    const TMACacheHint& hint = TMACacheHint::kEvictFirst) {
+    const L2CacheHint& hint = L2CacheHint::kEvictFirst) {
     // SM80: warp-cooperative cp.async — all 32 lanes MUST call this together (NOT inside elect_one)
     (void)ptr; (void)hint;
     const int lane_idx = threadIdx.x % 32;
@@ -89,7 +89,7 @@ __forceinline__ __device__ void cp_async_ca_warp(
 
 __forceinline__ __device__ void store_smem_warp(
     const void* dst_ptr, const void* src_ptr, const int& num_bytes,
-    const TMACacheHint& hint = TMACacheHint::kEvictNormal) {
+    const L2CacheHint& hint = L2CacheHint::kEvictNormal) {
     // SM80: warp-cooperative store — all 32 lanes MUST call this together (NOT inside elect_one)
     (void)hint;
     const int lane_idx = threadIdx.x % 32;
@@ -103,7 +103,7 @@ __forceinline__ __device__ void store_smem_warp(
 
 __forceinline__ __device__ void tma_store_1d_lane(
     const void* dst_ptr, const void* src_ptr, const int& num_bytes,
-    const TMACacheHint& hint = TMACacheHint::kEvictNormal) {
+    const L2CacheHint& hint = L2CacheHint::kEvictNormal) {
     // SM80: single-lane store for per-lane conditional paths (e.g. NVLink per-destination)
     (void)hint;
     const int num_int4 = num_bytes / sizeof(int4);
@@ -595,7 +595,7 @@ __forceinline__ __device__ void named_barrier(const int& idx) {
 }
 
 /// LD/ST instructions
-__forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, const int& value, const TMACacheHint& cache_hint = TMACacheHint::kEvictFirst) {
+__forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, const int& value, const L2CacheHint& cache_hint = L2CacheHint::kEvictFirst) {
     int4 ret = make_int4(0, 0, 0, 0);
     (void)cache_hint;
     if (value >= 0) {
@@ -608,7 +608,7 @@ __forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, const int& va
     return ret;
 }
 
-__forceinline__ __device__ int4 ldg_with_gtz_pred(const int4* ptr, const int& value, const TMACacheHint& cache_hint = TMACacheHint::kEvictFirst) {
+__forceinline__ __device__ int4 ldg_with_gtz_pred(const int4* ptr, const int& value, const L2CacheHint& cache_hint = L2CacheHint::kEvictFirst) {
     int4 ret = make_int4(0, 0, 0, 0);
     (void)cache_hint;
     if (value > 0) {
@@ -621,7 +621,7 @@ __forceinline__ __device__ int4 ldg_with_gtz_pred(const int4* ptr, const int& va
     return ret;
 }
 
-__forceinline__ __device__ int4 ld_with_gez_pred(const int4* ptr, const int& value, const TMACacheHint& cache_hint = TMACacheHint::kEvictFirst) {
+__forceinline__ __device__ int4 ld_with_gez_pred(const int4* ptr, const int& value, const L2CacheHint& cache_hint = L2CacheHint::kEvictFirst) {
     int4 ret = make_int4(0, 0, 0, 0);
     (void)cache_hint;
     if (value >= 0) {
@@ -727,6 +727,28 @@ __device__ __forceinline__ void fence_acq_rel_sys() {
     asm volatile("ppu.fence.acq_rel.sys;" ::: "memory");
 }
 
+// Plain stores already read shared memory synchronously; keep the completion fence anyway.
+template <int kNumRemainingWaits = 0>
+__device__ __forceinline__ void tma_store_wait_read() {
+    tma_store_wait<kNumRemainingWaits>();
+}
+
+template <int kNumBytes>
+__device__ __forceinline__ void st_bulk(void* smem_ptr) {
+    EP_STATIC_ASSERT(kNumBytes % sizeof(uint64_t) == 0, "Unaligned shared-memory clear");
+    for (int i = get_lane_idx(); i < kNumBytes / sizeof(uint64_t); i += 32)
+        static_cast<uint64_t*>(smem_ptr)[i] = 0;
+    __syncwarp();
+}
+
+// Must be called by all lanes; PPU remote FP32 atomic add requires system scope.
+__device__ __forceinline__ void tma_store_reduce_add_f32(
+    float* dst_ptr, const void* src_ptr, const int& num_bytes) {
+    const auto src = static_cast<const float*>(src_ptr);
+    for (int i = get_lane_idx(); i < num_bytes / sizeof(float); i += 32)
+        atomicAdd_system(dst_ptr + i, src[i]);
+}
+
 /// Intrinsics
 template <typename dtype_t>
 __device__ __forceinline__ dtype_t exchange(dtype_t ptr, const int& src_lane_idx) {
@@ -825,4 +847,4 @@ __device__ __forceinline__ void accumulate(float2& a, ppu_bfloat162 b) {
 
 #endif
 
-} // namespace deep_ep::elastic::ptx
+} // namespace deep_ep::ptx

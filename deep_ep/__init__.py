@@ -71,19 +71,23 @@ init_jit()
 from .buffers.legacy import Buffer
 # noinspection PyUnresolvedReferences
 from .utils.event import EventOverlap, EventHandle
-from .utils.envs import get_physical_domain_size, get_logical_domain_size
 
 # noinspection PyUnresolvedReferences
 from deep_ep._C import Config
 
-# The elastic (v2) APIs exist only when this wheel was built with `DEEPEP_ENABLE_V2`.
-# `topk_idx_t` is registered under that same guard on the C++ side, so it tells us
-# what the extension actually carries.
-# noinspection PyUnresolvedReferences
+# A legacy-only wheel skips the modules that depend on PCCL.
 import deep_ep._C as _C
-if hasattr(_C, 'topk_idx_t'):
-    from .buffers.elastic import ElasticBuffer, EPHandle
-    # noinspection PyUnresolvedReferences
-    from deep_ep._C import topk_idx_t
+if _C.has_v25:
+    from . import comm
+    from .comm import destroy_all_managed_nccl_comm, get_physical_domain_size, get_logical_domain_size
+    from .buffers.allocator import BufferAllocator
+    from .buffers.base import BufferBase
+    from .buffers.ep import EPBuffer, EPHandle
+    from .buffers.engram import EngramBuffer
+    from .buffers.bucket import BucketBuffer, BucketSession
+    from .buffers.pp import PPBuffer
+    from deep_ep._C import (
+        get_num_allocation_alignment, get_num_rdma_alignment, get_num_tma_alignment, topk_idx_t,
+    )
 
 __version__ = '2.3.0'

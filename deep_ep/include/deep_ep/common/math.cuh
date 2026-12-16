@@ -1,6 +1,28 @@
 #pragma once
 
-namespace deep_ep::elastic::math {
+#include <cstdint>
+#include <limits>
+#include <deep_ep/common/exception.cuh>
+
+namespace deep_ep::math {
+
+__forceinline__ __device__ __host__ constexpr int64_t checked_add(int64_t a, int64_t b) {
+    EP_UNIFIED_ASSERT(a >= 0 and b >= 0 and a <= std::numeric_limits<int64_t>::max() - b);
+    return a + b;
+}
+
+__forceinline__ __device__ __host__ constexpr int64_t checked_mul(int64_t a, int64_t b) {
+    EP_UNIFIED_ASSERT(a >= 0 and b >= 0);
+    EP_UNIFIED_ASSERT(b == 0 or a <= std::numeric_limits<int64_t>::max() / b);
+    return a * b;
+}
+
+__forceinline__ __device__ __host__ constexpr int64_t checked_align(int64_t value, int64_t alignment) {
+    EP_UNIFIED_ASSERT(value >= 0 and alignment > 0);
+    const auto remainder = value % alignment;
+    return checked_add(value, remainder == 0 ? 0 : alignment - remainder);
+}
+
 
 template <typename T>
 __forceinline__ __device__ __host__ T ceil_div(T a, T b) {
@@ -37,6 +59,11 @@ __forceinline__ __device__ __host__ dtype_t* advance_ptr(void* ptr, const int64_
     return reinterpret_cast<dtype_t*>(static_cast<int8_t*>(ptr) + num_bytes);
 }
 
+template <typename dtype_t = void>
+__forceinline__ __device__ __host__ const dtype_t* advance_ptr(const void* ptr, const int64_t num_bytes) {
+    return reinterpret_cast<const dtype_t*>(static_cast<const int8_t*>(ptr) + num_bytes);
+}
+
 __forceinline__ __device__ __host__ ptrdiff_t ptr_diff(const void* ptr, const void* base) {
     return static_cast<const int8_t*>(ptr) - static_cast<const int8_t*>(base);
 }
@@ -65,4 +92,4 @@ __device__ __forceinline__ void unpack2(const dtype_b_t& packed, dtype_a_t& x, d
     x = unpacked_ptr[0], y = unpacked_ptr[1];
 }
 
-}  // namespace deep_ep::elastic::math
+}  // namespace deep_ep::math

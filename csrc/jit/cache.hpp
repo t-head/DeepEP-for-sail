@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 #include "kernel_runtime.hpp"
@@ -9,22 +10,29 @@
 namespace deep_ep::jit {
 
 class KernelRuntimeCache {
+    std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<KernelRuntime>> cache;
 
 public:
     KernelRuntimeCache() = default;
 
     void clear() {
+        std::lock_guard<std::mutex> lock(mutex);
         cache.clear();
     }
 
-    std::shared_ptr<KernelRuntime> get(const std::filesystem::path& dir_path, bool init_sailshmem = false) {
+    std::shared_ptr<KernelRuntime> get(const std::filesystem::path& dir_path, bool init_sailshmem = false,
+                                       bool allow_load = true) {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto key = dir_path.string() + (init_sailshmem ? "$$sailshmem" : "$$plain");
         // Hit the runtime cache
-        if (const auto iterator = cache.find(dir_path); iterator != cache.end())
+        if (const auto iterator = cache.find(key); iterator != cache.end())
             return iterator->second;
 
+        if (not allow_load)
+            return nullptr;
         if (KernelRuntime::check_validity(dir_path))
-            return cache[dir_path] = std::make_shared<KernelRuntime>(dir_path, init_sailshmem);
+            return cache[key] = std::make_shared<KernelRuntime>(dir_path, init_sailshmem);
         return nullptr;
     }
 };

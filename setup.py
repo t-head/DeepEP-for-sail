@@ -1,6 +1,7 @@
 import os
 import ast
 import re
+import shutil
 import subprocess
 import importlib.util
 import setuptools
@@ -13,7 +14,9 @@ from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 
 current_dir = os.path.dirname(os.path.realpath(__file__))
-persistent_env_names = ('EP_JIT_CACHE_DIR', 'EP_JIT_PRINT_COMPILER_COMMAND', 'EP_NUM_TOPK_IDX_BITS', 'EP_PCCL_ROOT_DIR')
+persistent_env_names = ('EP_JIT_CACHE_DIR', 'EP_JIT_PRINT_COMPILER_COMMAND', 'EP_JIT_CPP_STANDARD',
+                        'EP_NUM_TOPK_IDX_BITS', 'EP_PCCL_ROOT_DIR',
+                        'EP_DEFAULT_RDMA_SL', 'EP_OVERRIDE_RDMA_SL')
 
 # Load `find_pkgs` standalone so we don't trigger `deep_ep.__init__` at setup time
 # (it imports the not-yet-built `_C` extension).
@@ -21,6 +24,13 @@ _find_pkgs_spec = importlib.util.spec_from_file_location(
     'find_pkgs', os.path.join(current_dir, 'deep_ep', 'utils', 'find_pkgs.py'))
 find_pkgs = importlib.util.module_from_spec(_find_pkgs_spec)
 _find_pkgs_spec.loader.exec_module(find_pkgs)
+
+def get_topk_idx_bits():
+    bits = int(os.getenv('EP_NUM_TOPK_IDX_BITS', '64'))
+    if bits not in (32, 64):
+        raise ValueError('EP_NUM_TOPK_IDX_BITS must be 32 or 64')
+    return bits
+
 
 def get_package_version():
     with open(Path(current_dir) / 'deep_ep' / '__init__.py', 'r') as f:
@@ -118,8 +128,35 @@ class CustomBuildPy(build_py):
         # Make clusters' cache setting default into `envs.py`
         self.generate_default_envs()
 
-        # Finally, run the regular build
         build_py.run(self)
+        # Keep build sources for installed-package diagnostics without a DeepJIT dependency.
+        package_dir = Path(self.build_lib) / 'deep_ep' / 'csrc'
+        shutil.copytree(Path(current_dir) / 'csrc', package_dir, dirs_exist_ok=True)
+        self.prune_stale_sources()
+
+    def prune_stale_sources(self):
+        # Incremental packaging must not resurrect deleted APIs; keep native binaries intact.
+        package_root = Path(self.build_lib) / 'deep_ep'
+        source_suffixes = {'.py', '.pyc', '.pyo', '.h', '.hpp', '.cu', '.cuh', '.cpp'}
+        for path in package_root.rglob('*'):
+            if not path.is_file() or path.suffix not in source_suffixes:
+                continue
+            relative = path.relative_to(package_root)
+            if path.suffix in {'.pyc', '.pyo'}:
+                if path.parent.name == '__pycache__':
+                    try:
+                        relative = Path(importlib.util.source_from_cache(str(path))).relative_to(package_root)
+                    except ValueError:
+                        path.unlink()
+                        continue
+                else:
+                    relative = relative.with_suffix('.py')
+            if relative.as_posix() == 'envs.py':
+                continue
+            source = (Path(current_dir) / 'csrc' / Path(*relative.parts[1:]) if relative.parts[0] == 'csrc'
+                      else Path(current_dir) / 'deep_ep' / relative)
+            if not source.is_file():
+                path.unlink()
 
     def generate_default_envs(self):
         code = '# Pre-installed environment variables\n'
@@ -158,10 +195,6 @@ if __name__ == '__main__':
     print(f'Legacy communication backend: {legacy_backend}')
     use_gin = legacy_backend == 'pccl_gin'
 
-    # sailSHMEM is the transport of the sailSHMEM backend only: GIN talks to the NIC
-    # through pccl, and elastic (v2) through `deep_ep::pccl`. Pin it to None under GIN
-    # rather than merely skipping the assert, so that any remaining use below fails
-    # loudly instead of silently reintroducing the dependency from a stale env var.
     sailshmem_dir = None
     if not use_gin:
         sailshmem_dir = os.getenv('SAILSHMEM_DIR', None)
@@ -173,10 +206,10 @@ if __name__ == '__main__':
     #    pccl is a hard error rather than a silent downgrade to sailSHMEM: the wheel
     #    records the backend it was built with and `deep_ep.Buffer` rejects the other
     #    one, so falling back would only defer the failure to the first run.
-    #  - Elastic (v2) is auto-detected instead: it needs the very same pccl device
-    #    API, so it is compiled in whenever one is available and quietly left out
-    #    otherwise. That keeps DeepEP buildable on sailSHMEM-only machines, where the
-    #    legacy half is all that can run anyway.
+    #  - The non-legacy kernels are auto-detected instead: they need the very same
+    #    pccl device API, so they are compiled in whenever one is available and
+    #    quietly left out otherwise. That keeps DeepEP buildable on sailSHMEM-only
+    #    machines, where the legacy half is all that can run anyway.
     pccl_root_dir, pccl_version_code, pccl_blocker = probe_pccl_gin_env()
     assert not use_gin or pccl_blocker is None, \
         f'DEEPEP_BACKEND={legacy_backend} was requested but GIN is not supported ' \
@@ -190,24 +223,25 @@ if __name__ == '__main__':
               f'GIN requires >= {format_pccl_version(MIN_GIN_PCCL_VERSION_CODE)} '
               f'({MIN_GIN_PCCL_VERSION_CODE})')
     else:
-        print(f'Elastic (v2) will NOT be built: {pccl_blocker}')
+        print(f'V2.5 will NOT be built: {pccl_blocker}')
 
     # `use_gin` implies `build_v2` via the assertion above, but keep both terms so the
     # requirement stays readable if either side is ever relaxed.
     need_pccl = use_gin or build_v2
-    cxx_flags = ['-O3', '-Wno-deprecated-declarations', '-Wno-unused-variable',
-                 '-Wno-sign-compare', '-Wno-reorder', '-Wno-attributes']
-    hgcc_flags = ['-O3', '-dopt', '3', '-Xcompiler', '-O3', '-rdc=true']
+    topk_idx_bits = get_topk_idx_bits()
+    topk_idx_macro = f'-DEP_NUM_TOPK_IDX_BITS={topk_idx_bits}'
+    print(f'Routing-index ABI: {topk_idx_bits} bits')
+    cxx_flags = ['-std=c++20', '-O3', '-Wno-deprecated-declarations', '-Wno-unused-variable',
+                 '-Wno-sign-compare', '-Wno-reorder', '-Wno-attributes', topk_idx_macro]
+    hgcc_flags = ['-std=c++20', '-O3', '-dopt', '3', '-Xcompiler', '-O3', '-rdc=true', topk_idx_macro]
     compat_header = Path(torch.__file__).resolve().parent / '.ppu_compat' / 'compatible_wrapper.h'
-    if getattr(torch.version, 'sail', None) is not None and compat_header.is_file():
+    if (not int(os.getenv('DEEPEP_DISABLE_COMPAT_HEADER', '0')) and
+            getattr(torch.version, 'sail', None) is not None and compat_header.is_file()):
         cxx_flags.extend(['-include', str(compat_header)])
     if use_gin:
         cxx_flags.append('-DDEEPEP_LEGACY_BACKEND_GIN')
         hgcc_flags.append('-DDEEPEP_LEGACY_BACKEND_GIN')
     if build_v2:
-        # Gates every elastic (v2) translation unit, the `deep_ep::pccl` host API in
-        # `kernels/backend/api.cuh` and the v2 pybind registrations, so that a build
-        # without a usable pccl never reaches for <pccl.h>.
         cxx_flags.append('-DDEEPEP_ENABLE_V2')
         hgcc_flags.append('-DDEEPEP_ENABLE_V2')
 
@@ -243,10 +277,9 @@ if __name__ == '__main__':
         # nothing in a GIN build references it.
         sources.append('csrc/kernels/backend/sailshmem.cu')
     if build_v2:
-        # `pccl.cu` implements the `deep_ep::pccl` host API and `hggc_driver.cu` the
-        # batched write/wait helpers; both are used only by elastic (v2).
-        sources.extend(['csrc/kernels/backend/pccl.cu',
-                        'csrc/kernels/backend/hggc_driver.cu'])
+        # Communication state and copy-engine sources of the non-legacy kernels; legacy backends remain independent.
+        sources.extend(['csrc/kernels/comm/context.cpp',
+                        'csrc/kernels/driver/driver.cpp'])
 
     sdk_home = Path(sdk_dir if build_mode == 'sdk' else output_dir)
     if (sdk_home / 'include/sail/cooperative_groups.h').is_file():

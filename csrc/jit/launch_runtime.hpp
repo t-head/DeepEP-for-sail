@@ -35,9 +35,7 @@ public:
         auto code = Derived::generate_impl(args);
 
         // NOTES: we require that `generate_impl`'s includes never change
-        static std::string include_hash;
-        if (include_hash.empty())
-            include_hash = include_parser->get_hash_value(code);
+        static const std::string include_hash = include_parser->get_hash_value(code);
 
         // TODO: optimize string concat performance
         code = fmt::format("// Includes' hash value: {}\n{}", include_hash, code);

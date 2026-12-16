@@ -25,6 +25,7 @@
 #endif
 
 #include <cstdint>
+#include <deep_ep/common/backend_capabilities.cuh>
 #include <hggc_bf16.h>
 #include <hggc_runtime.h>
 
@@ -74,7 +75,22 @@ union sf_pack_t {
 constexpr int kNumTMAAlignedBytes = 16;
 constexpr int kNumAlignedSFPacks = 16 / sizeof(sf_pack_t);
 
-// Some communication channel settings
-constexpr int kNumMaxChannels = 1024;
+// Shared alignment and capacity constraints; each layout separately satisfies
+// the PPU bulk 512-byte constraint.
+constexpr int kNumTMAAlignmentBytes = 32;
+constexpr int kNumRDMAAlignmentBytes = 64;
+constexpr int kNumAllocationAlignmentBytes = 2 * 1024 * 1024;
+static_assert(kNumRDMAAlignmentBytes % kNumTMAAlignmentBytes == 0);
+static_assert(kNumAllocationAlignmentBytes % kNumRDMAAlignmentBytes == 0);
+constexpr int kNumMaxRanks = 1024;
+constexpr int kNumMaxRDMARanks = kNumMaxRanks;
+constexpr int kNumMaxNVLRanks = kNumMaxRanks;
+constexpr int kNumMaxScaleoutRanks = kNumMaxRanks;
+constexpr int kNumMaxScaleupRanks = kNumMaxRanks;
+constexpr int kNumMaxContexts = 8;
+constexpr int kNumMaxQPs = 1024;
+constexpr int kDefaultQPDepth = 1024;
+constexpr int kNumMaxSignalBytes = 16 * 1024 * 1024;
+constexpr int kNumMaxChannels = 1280;
 
 } // namespace deep_ep

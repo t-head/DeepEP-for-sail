@@ -1879,10 +1879,6 @@ static void register_apis(pybind11::module_& m) {
         .def("get_num_sms", &Config::get_num_sms);
     m.def("get_low_latency_rdma_size_hint", &get_low_latency_rdma_size_hint);
 
-    pybind11::class_<EventHandle>(m, "EventHandle")
-        .def(pybind11::init<>())
-        .def("current_stream_wait", &EventHandle::current_stream_wait);
-
     pybind11::class_<Buffer>(m, "Buffer")
         .def(pybind11::init<int, int, int, int64_t, int64_t, bool, bool, bool, int, int>())
         .def("is_available", &Buffer::is_available)
