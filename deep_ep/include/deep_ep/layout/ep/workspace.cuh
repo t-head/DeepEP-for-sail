@@ -10,6 +10,7 @@ struct alignas(kNumRDMAAlignmentBytes) EPSignals {
     static constexpr int kNumMaxExperts = 2048;
     static constexpr int kNumMaxExpertsPerRank = 512;
     static constexpr int kNumMaxChannels = 1280;
+    static constexpr int kNumMaxLBBlockBarriers = 256;
 
     BarrierSignals barrier_signals;
     int64_t notify_reduction[kNumMaxRanks + kNumMaxExperts];
@@ -20,7 +21,9 @@ struct alignas(kNumRDMAAlignmentBytes) EPSignals {
     // count so per-channel progress signals stay in adjacent cache lines.
     int64_t scaleout_channel_signaled_tail[kNumMaxChannels * kNumMaxRanks];
     int channel_scaleup_tail[kNumMaxChannels * kNumMaxRanks];
-    int64_t lb_chunk_idx_counter;
+    // Legacy global-atomic EPLB chunk counter (superseded by lock-free static partitioning).
+    // int64_t lb_chunk_idx_counter;
+    LsaBlockBarrierSlot lb_block_barriers[kNumMaxLBBlockBarriers];
 };
 EP_STATIC_ASSERT(sizeof(EPSignals) <= kNumMaxSignalBytes, "Too many signals");
 
@@ -110,8 +113,13 @@ struct EPWorkspaceLayout {
                static_cast<int64_t>(channel_idx) * num_scaleup_ranks + scaleup_rank_idx;
     }
 
-    __forceinline__ __device__ __host__ int64_t* get_lb_chunk_idx_counter_ptr() const {
-        return &signals.lb_chunk_idx_counter;
+    // Legacy global-atomic EPLB chunk counter accessor (no longer used).
+    // __forceinline__ __device__ __host__ int64_t* get_lb_chunk_idx_counter_ptr() const {
+    //     return &signals.lb_chunk_idx_counter;
+    // }
+
+    __forceinline__ __device__ __host__ LsaBlockBarrierSlot& get_lb_block_barrier_slot(const int& sm_idx) const {
+        return signals.lb_block_barriers[sm_idx];
     }
 };
 

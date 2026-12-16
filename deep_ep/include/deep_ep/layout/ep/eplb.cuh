@@ -11,6 +11,10 @@
 
 namespace deep_ep::layout {
 
+// Legacy 32 KiB dynamic SMEM task list (`EPLBTask` / `EPLBSharedMemoryLayout`) and global-atomic
+// chunk iterator (`EPWeightIterator`) are superseded by compact per-kernel static SMEM metadata
+// and lock-free partitioning in `prefetch_weights.cuh` and `reduce_grads.cuh`.
+#if 0
 // One exchange pair between an original expert and a redundant expert slot
 struct EPLBTask {
     int local_expert_idx;
@@ -51,6 +55,7 @@ struct alignas(ptx::kNumVectorAlignBytes) EPLBSharedMemoryLayout {
 #endif
 };
 EP_STATIC_ASSERT(sizeof(EPLBSharedMemoryLayout) <= EPLBSharedMemoryLayout::kNumBytes, "LB metadata exceeds shared-memory capacity");
+#endif
 
 static constexpr int kNumMaxWeightEntries = 16;
 
@@ -79,6 +84,7 @@ struct EPWeightList {
     }
 };
 
+#if 0
 #ifdef __HGGCCC__
 // Claim chunks in weight, chunk, task order
 template <int kNumWeights, int kNumBytesPerChunk>
@@ -133,6 +139,7 @@ private:
     int weight_idx = 0;
     int64_t num_skipped_chunks = 0;
 };
+#endif
 #endif
 
 }  // namespace deep_ep::layout
