@@ -1,7 +1,7 @@
 #pragma once
 
 #include <algorithm>
-#include <cooperative_groups.h>
+#include <deep_ep/common/cooperative_groups.cuh>
 #include <utility>
 
 #include <deep_ep/comm/barrier.cuh>

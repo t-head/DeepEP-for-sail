@@ -25,7 +25,7 @@ std::tuple<int, int> get_physical_domain_size(const int64_t& pccl_comm);
 
 std::tuple<int, int> get_logical_domain_size(const int64_t& pccl_comm, const bool& allow_hybrid_mode);
 
-// std::tuple<int, int> get_gin_min_stride(const int64_t& pccl_comm);
+std::tuple<int, int> get_gin_min_stride(const int64_t& pccl_comm);
 
 class Context {
     void* raw_window_ptr = nullptr;
@@ -61,7 +61,7 @@ public:
     std::vector<pcclWindow_t> rdma_storage_windows;
     pcclWindow_t* rdma_storage_windows_gpu = nullptr;
 
-    Context(const int64_t& pccl_comm,
+    Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& shared_comm,
             const int& num_ranks, const int& rank_idx,
             const int64_t& num_workspace_bytes,
             const int64_t& num_gpu_buffer_bytes,

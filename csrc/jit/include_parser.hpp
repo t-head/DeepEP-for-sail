@@ -23,7 +23,7 @@ class IncludeParser {
 
     static std::vector<std::string> get_includes(const std::string& code, const std::filesystem::path& file_path = "") {
         std::vector<std::string> includes;
-        const std::regex pattern(R"(#\s*include\s*[<"][^>"]+[>"])");
+        static const std::regex pattern(R"(#\s*include\s*[<"][^>"]+[>"])");
         std::sregex_iterator iter(code.begin(), code.end(), pattern);
         const std::sregex_iterator end;
 

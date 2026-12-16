@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cooperative_groups.h>
+#include <deep_ep/common/cooperative_groups.cuh>
 #include <pccl.h>
 #include <pccl_device.h>
 

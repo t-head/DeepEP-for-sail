@@ -14,6 +14,7 @@ using layout::EngramIssueWarpLayout;
 
 template <int kNumSMs, int kNumQPs,
           int kNumSFWarpsPerSM, int kNumIssueWarpsPerSM,
+          int kTokensPerTile,
           typename engram_layout_t,
           int kNumSFPacks,
           int kNumMaxTokens,
@@ -43,6 +44,7 @@ engram_fetch_impl(
     constexpr int kWarpSize = 32;
     constexpr int kNumLayers = engram_layout_t::kNumLayers;
     constexpr int kNumEntriesPerToken = engram_layout_t::kNumEntriesPerToken;
+    EP_STATIC_ASSERT(kTokensPerTile == 1 or kTokensPerTile == 32, "Invalid token tile");
     EP_STATIC_ASSERT(static_cast<int64_t>(kNumMaxTokens) * kNumEntriesPerToken <=
                      std::numeric_limits<int>::max(), "Engram request entry index overflow");
 
@@ -56,7 +58,7 @@ engram_fetch_impl(
     if (warp_idx < kNumIssueWarpsPerSM) {
         constexpr int kNumPeerContexts = kNumRDMAPeers * kNumQPs;
         const auto issue_warp_idx = sm_idx * kNumIssueWarpsPerSM + warp_idx;
-        const auto num_token_tiles = layout::get_engram_token_tiles(num_tokens);
+        const auto num_token_tiles = math::constexpr_ceil_div(num_tokens, kTokensPerTile);
         const auto issue_layout = EngramIssueWarpLayout<
             kNumRDMAPeers, kNumQPs, kNumIssueWarps>(issue_warp_idx);
         if (issue_layout.peer_warp_idx >= num_token_tiles)
@@ -109,11 +111,13 @@ engram_fetch_impl(
             for (int token_tile_idx = issue_layout.peer_warp_idx;
                  token_tile_idx < num_token_tiles;
                  token_tile_idx += issue_layout.num_peer_warps) {
-                const auto first_entry_idx = static_cast<int64_t>(token_tile_idx) * kWarpSize * kNumEntriesPerToken;
+                const auto first_entry_idx = static_cast<int64_t>(token_tile_idx) * kTokensPerTile * kNumEntriesPerToken;
 
-                for (int round_idx = 0; round_idx < kNumEntriesPerToken; ++round_idx) {
+                for (int round_idx = 0; round_idx < math::constexpr_ceil_div(kTokensPerTile * kNumEntriesPerToken, kWarpSize); ++round_idx) {
                     const auto entry_idx = first_entry_idx + static_cast<int64_t>(round_idx) * kWarpSize + lane_idx;
-                    const auto global_idx = entry_idx < num_entries
+                    const bool in_tile = kTokensPerTile == kWarpSize or
+                        round_idx * kWarpSize + lane_idx < kTokensPerTile * kNumEntriesPerToken;
+                    const auto global_idx = in_tile and entry_idx < num_entries
                         ? __ldg(indices + layer_idx * num_entries + entry_idx)
                         : -1;
                     EP_DEVICE_ASSERT(engram_layout_t::is_valid_global_idx(layer_idx, global_idx));
@@ -227,7 +231,7 @@ engram_fetch_impl(
 
         #pragma unroll
         for (int layer_idx = 0; layer_idx < kNumLayers; ++layer_idx) {
-            const auto num_token_tiles = layout::get_engram_token_tiles(num_tokens);
+            const auto num_token_tiles = math::constexpr_ceil_div(num_tokens, kWarpSize);
             for (int64_t i = sf_warp_idx; i < static_cast<int64_t>(kNumEntriesPerToken) * num_token_tiles; i += kNumSFWarps) {
                 const auto entry_slot_idx = i / num_token_tiles;
                 const auto token_tile_idx = i % num_token_tiles;

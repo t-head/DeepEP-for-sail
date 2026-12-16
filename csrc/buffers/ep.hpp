@@ -84,7 +84,7 @@ public:
             layout::EPWorkspaceLayout::get_num_bytes(), kNumAllocationAlignmentBytes);
 
         context = std::make_shared<comm::Context>(
-            pccl_comm, num_ranks, rank_idx,
+            pccl_comm, symmetric::shared_comm_t{}, num_ranks, rank_idx,
             num_workspace_bytes, num_gpu_buffer_bytes, 0, true,
             allow_hybrid_mode, sl_idx, num_allocated_qps,
             0, num_cpu_timeout_secs, num_gpu_timeout_secs);

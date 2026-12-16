@@ -40,7 +40,6 @@ public:
     void* ptr = nullptr;
     int64_t num_sym_bytes = 0;
     int64_t rdma_storage_stride_bytes = 0;
-    void* storage_ptr = nullptr;
 
     virtual ~SymmetricMemory() noexcept(0) = default;
 };
@@ -48,10 +47,6 @@ public:
 // Wraps pcclMemAlloc/pcclMemFree (pure GPU, current default)
 class GPUSymmetricMemory final : public SymmetricMemory {
     void cleanup() noexcept {
-        if (storage_ptr != nullptr) {
-            best_effort_release("storage pcclMemFree", [&] { return pcclMemFree(storage_ptr); });
-            storage_ptr = nullptr;
-        }
         if (ptr != nullptr) {
             best_effort_release("pcclMemFree", [&] { return pcclMemFree(ptr); });
             ptr = nullptr;
@@ -59,24 +54,17 @@ class GPUSymmetricMemory final : public SymmetricMemory {
     }
 
 public:
-    explicit GPUSymmetricMemory(const int64_t& num_sym_bytes, const int64_t& num_storage_bytes = 0) {
+    explicit GPUSymmetricMemory(const int64_t& num_sym_bytes) {
         EP_HOST_ASSERT(num_sym_bytes > 0 and num_sym_bytes % kNumAllocationAlignmentBytes == 0);
-        EP_HOST_ASSERT(num_storage_bytes >= 0 and num_storage_bytes % kNumAllocationAlignmentBytes == 0);
         ScopeExit rollback([&]() noexcept { cleanup(); });
         PCCL_CHECK(pcclMemAlloc(&ptr, num_sym_bytes));
         EP_HOST_ASSERT(reinterpret_cast<uint64_t>(ptr) % kNumAllocationAlignmentBytes == 0);
-        // Each rank owns a native PCCL storage allocation; all peer mapping is
-        // handled by window registration.
-        if (num_storage_bytes > 0)
-            PCCL_CHECK(pcclMemAlloc(&storage_ptr, num_storage_bytes));
         this->num_sym_bytes = num_sym_bytes;
         rollback.release();
     }
 
     ~GPUSymmetricMemory() noexcept override { cleanup(); }
 };
-
-#if 0
 
 struct DeviceContext {
     int device_idx;
@@ -423,16 +411,10 @@ static std::shared_ptr<SymmetricMemory> alloc(const int64_t& num_sym_bytes,
         result = std::make_shared<GPUSymmetricMemory>(num_sym_bytes);
     }
 
-    // CPU registration capability is validated against actual PCCL properties by
-    // Context; no version-specific environment switch is used.
+    // 对齐上游：只在未显式设置时启用 CPU-backed segment 注册。
+    if (num_rdma_storage_bytes > 0 and use_cpu_rdma_storage)
+        setenv("PCCL_ELASTIC_BUFFER_REGISTER", "1", 0);
     return result;
-}
-#endif
-
-// DEFAULT workaround: create only this rank's native PCCL allocation.
-static std::shared_ptr<SymmetricMemory> alloc(const int64_t& num_sym_bytes,
-                                              const int64_t& num_rdma_storage_bytes = 0) {
-    return std::make_shared<GPUSymmetricMemory>(num_sym_bytes, num_rdma_storage_bytes);
 }
 
 }  // namespace deep_ep::symmetric

@@ -296,6 +296,8 @@ if __name__ == '__main__':
         library_dirs.append(f'{pccl_root_dir}/lib')
     include_dirs.append(str(sdk_home / 'include'))
     include_dirs.append(str(sdk_home / 'include/hgtx3'))
+    if (sdk_home / 'include/sail').is_dir():
+        include_dirs.append(str(sdk_home / 'include/sail'))
     if (sdk_home / 'include/cccl').is_dir():
         include_dirs.append(str(sdk_home / 'include/cccl'))
     library_dirs.extend(str(sdk_home / name) for name in ('lib', 'lib64')

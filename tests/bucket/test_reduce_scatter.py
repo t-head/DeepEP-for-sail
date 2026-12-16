@@ -20,6 +20,32 @@ from deep_ep.utils.math import align
 from deep_ep.utils.testing import bench_kineto, parse_num_bytes
 
 
+def stochastic_round_bf16_cpu(x: torch.Tensor, self_rank: int, num_ranks: int) -> torch.Tensor:
+    """Build the software-rounding reference on CPU while preserving this rank's FP32 shard."""
+    values = x.cpu().contiguous()
+    bits = values.view(torch.int32).to(torch.int64).view(-1, 4) & 0xffffffff
+    # NOTES: `init_dist` makes CUDA the default device, so CPU tensors must be explicit
+    index = torch.arange(bits.shape[0], dtype=torch.int64, device='cpu')
+    weights = torch.tensor([0x5671D42B, 0x9995E499, 0xACE1B8A5, 0xE153538D], dtype=torch.int64, device='cpu')
+    h = ((bits * weights).sum(dim=1) + index) & 0xffffffff
+    h ^= h >> 23
+    h = (h * 0x7FEB352D) & 0xffffffff
+    h ^= h >> 16
+    h1 = (h * 0x846CA68B) & 0xffffffff
+    h2 = (h * 0xD35A2D97) & 0xffffffff
+    h1 ^= h1 >> 11
+    h2 ^= h2 >> 11
+    random_bits = torch.stack((h1 & 0xffff, h1 >> 16, h2 & 0xffff, h2 >> 16), dim=1)
+    rounded = ((bits + random_bits) & 0xffffffff) >> 16
+    magnitude = bits & 0x7fffffff
+    rounded = torch.where(magnitude == 0x7f800000, bits >> 16, rounded)
+    rounded = torch.where(magnitude > 0x7f800000, torch.full_like(rounded, 0x7fff), rounded)
+    output = (rounded << 16).to(torch.int32).view(torch.float32).view_as(values)
+    shard = x.numel() // num_ranks
+    output[self_rank * shard:(self_rank + 1) * shard] = values[self_rank * shard:(self_rank + 1) * shard]
+    return output.to(x.device)
+
+
 def import_baseline():
     stochastic_round_bf16 = None
     try:
@@ -32,7 +58,8 @@ def import_baseline():
         spec.loader.exec_module(tilelang_ops)
         stochastic_round_bf16 = tilelang_ops.stochastic_round_bf16
     except Exception as ex:
-        dist_print(f'Failed to load bf16 stochastic rounding helper: {ex}, test does not guarantee bitwise alignment', once_in_node=True)
+        dist_print(f'TileLang reference unavailable ({ex}); using CPU software-rounding reference with exact comparison', once_in_node=True)
+        stochastic_round_bf16 = stochastic_round_bf16_cpu
         dist_print(once_in_node=True)
     return stochastic_round_bf16
 

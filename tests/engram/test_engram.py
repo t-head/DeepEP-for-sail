@@ -18,6 +18,10 @@ from deep_ep.utils.testing import bench_kineto
 @torch.inference_mode()
 def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     rank, num_ranks, group = init_dist(local_rank, num_local_ranks)
+    num_nodes = num_ranks // num_local_ranks
+    if args.remote_node_only:
+        assert num_nodes > 1, '--remote-node-only requires multiple nodes'
+    remote_node = (rank // num_local_ranks + 1) % num_nodes
     dtype = torch.float8_e4m3fn if args.use_fp8 else torch.bfloat16
     num_entries_per_layer = [int(x) for x in args.num_entries_per_layer.split(',')]
     num_layers = len(num_entries_per_layer)
@@ -64,12 +68,16 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     def gen_indices():
         indices_per_layer = []
         for num_entries in num_entries_per_layer:
-            table_size = num_ranks * num_entries // args.num_entries_per_token
-            table_offsets = torch.arange(
+            source_ranks = num_local_ranks if args.remote_node_only else num_ranks
+            first_source_rank = remote_node * num_local_ranks if args.remote_node_only else 0
+            table_size = source_ranks * num_entries // args.num_entries_per_token
+            table_offsets = first_source_rank * num_entries + torch.arange(
                 args.num_entries_per_token, device='cuda', dtype=torch.int) * table_size
             indices_per_layer.append(table_offsets + torch.randint(
                 0, table_size, (args.num_tokens, args.num_entries_per_token),
                 device='cuda', dtype=torch.int))
+            if args.remote_node_only:
+                assert torch.all(indices_per_layer[-1] // (num_local_ranks * num_entries) == remote_node)
         return torch.stack(indices_per_layer)
 
     # Correctness check
@@ -100,6 +108,71 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 if args.use_fp8:
                     assert torch.equal(ref_sf_per_layer[layer_idx], fetched_sf), \
                         f'fp8 scaling-factor mismatch ({layer_idx=})'
+
+    if args.test_boundaries:
+        assert not args.skip_check, '--test-boundaries requires correctness checking'
+        # 同一 buffer 跨分块阈值反复调用，同时验证零请求及每层 flush/reset。
+        count = 0
+        for tokens in (0, 1, 7, 31, 32, 33, 64, 0, 32, 1, 33):
+            if tokens > args.num_tokens:
+                continue
+            for invalid_mode in ('valid', 'sparse', 'all'):
+                for column_major in ((False, True) if args.use_fp8 else (True,)):
+                    indices = gen_indices()[:, :tokens].contiguous()
+                    if invalid_mode == 'sparse':
+                        indices.view(-1)[::3] = -1
+                    elif invalid_mode == 'all':
+                        indices.fill_(-1)
+                    hooks = buffer.fetch(indices, num_qps=num_qps,
+                                         use_tma_aligned_col_major_sf=column_major)
+                    for layer in reversed(range(num_layers)):
+                        fetched = hooks[layer]()
+                        data, sf = fetched if args.use_fp8 else (fetched, None)
+                        valid = indices[layer] >= 0
+                        safe = indices[layer].clamp_min(0).view(-1)
+                        wanted = global_storages[layer][safe].to(torch.float32).view(
+                            tokens, args.num_entries_per_token, args.hidden)
+                        actual = data.to(torch.float32).view(tokens, args.num_entries_per_token, args.hidden)
+                        # -1 对应输出未定义，只比较有效 entry；全 -1 仍必须完成 flush/wait。
+                        assert torch.equal(actual[valid], wanted[valid]), (
+                            tokens, invalid_mode, column_major, layer)
+                        if args.use_fp8:
+                            wanted_sf = sfs[layer][safe].view(tokens, args.num_entries_per_token, num_sf_packs)
+                            actual_sf = sf.reshape(tokens, args.num_entries_per_token, num_sf_packs)
+                            assert torch.equal(actual_sf[valid], wanted_sf[valid]), (
+                                'SF', tokens, invalid_mode, column_major, layer)
+                    count += 1
+        dist_print(f' > 边界检查通过：{count} cases，host storage={args.use_cpu_rdma_storage}', once_in_node=True)
+
+        # 两种 tile specialization 必须分别预热后再 capture。
+        for tokens in (1, 33):
+            if tokens > args.num_tokens:
+                continue
+            indices = gen_indices()[:, :tokens].contiguous()
+            for _ in range(2):
+                for hook in buffer.fetch(indices, num_qps=num_qps):
+                    hook()
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = [hook() for hook in buffer.fetch(indices, num_qps=num_qps)]
+            for _ in range(3):
+                graph.replay()
+                torch.cuda.synchronize()
+                for layer, fetched in enumerate(captured):
+                    data, sf = fetched if args.use_fp8 else (fetched, None)
+                    safe = indices[layer].view(-1)
+                    wanted = global_storages[layer][safe].view(tokens, args.num_entries_per_token * args.hidden)
+                    assert torch.equal(data, wanted), ('graph', tokens, layer)
+                    if args.use_fp8:
+                        wanted_sf = sfs[layer][safe].view(tokens, args.num_entries_per_token * num_sf_packs)
+                        assert torch.equal(sf, wanted_sf), ('graph SF', tokens, layer)
+            dist_print(f' > Graph 回放通过：tokens={tokens}', once_in_node=True)
+
+    if args.skip_perf_test:
+        buffer.destroy()
+        dist.destroy_process_group()
+        return
 
     # Performance test
     dist_print('Running performance test ...', once_in_node=True)
@@ -146,8 +219,11 @@ if __name__ == '__main__':
     parser.add_argument('--num-tokens', type=int, default=512, help='Number of tokens to fetch')
     parser.add_argument('--num-entries-per-token', type=int, default=24, help='Number of entries concatenated per token')
     parser.add_argument('--skip-check', action='store_true', help='Skip correctness check')
+    parser.add_argument('--test-boundaries', action='store_true', help='验证分块边界、-1 索引、SF 布局及 Graph 回放')
+    parser.add_argument('--skip-perf-test', action='store_true', help='仅运行正确性测试')
     parser.add_argument('--use-fp8', action='store_true', help='Store entries in FP8 with replicated scaling factors')
     parser.add_argument('--use-cpu-rdma-storage', action='store_true', help='Store Engram shards in CPU memory')
+    parser.add_argument('--remote-node-only', action='store_true', help='Read every valid request from another node')
     parser.add_argument('--allow-hybrid-mode', action='store_true', help='Enable hybrid mode (multi-plane)')
     parser.add_argument('--dump-profile-traces', type=str, default='', help='Dump profiling trace JSONs')
     args = parser.parse_args()

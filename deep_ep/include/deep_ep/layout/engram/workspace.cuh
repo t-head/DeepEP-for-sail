@@ -21,9 +21,16 @@ struct alignas(kNumRDMAAlignmentBytes) EngramWorkspace {
 };
 EP_STATIC_ASSERT(sizeof(EngramWorkspace) <= kNumMaxSignalBytes, "Too many signals");
 
+__forceinline__ __device__ __host__ constexpr int get_engram_tokens_per_tile(int tokens) {
+    EP_UNIFIED_ASSERT(tokens >= 0);
+    // Small batches otherwise activate only one GIN context per peer.
+    return tokens <= 32 ? 1 : 32;
+}
+
 __forceinline__ __device__ __host__ constexpr int get_engram_token_tiles(int tokens) {
     EP_UNIFIED_ASSERT(tokens >= 0);
-    return tokens / 32 + (tokens % 32 != 0);
+    const auto tile = get_engram_tokens_per_tile(tokens);
+    return tokens / tile + (tokens % tile != 0);
 }
 
 __forceinline__ __device__ __host__ constexpr int get_engram_active_gin_contexts(int qps, int tokens) {

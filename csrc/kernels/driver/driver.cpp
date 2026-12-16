@@ -5,7 +5,11 @@
 #include <hggc_runtime_api.h>
 
 #include <deep_ep/common/exception.cuh>
+#include <deep_ep/common/math.cuh>
+#include <deep_ep/impls/comm/copy_engine.cuh>
 
+#include "../../runtime/jit.hpp"
+#include "../../utils/hgtx.hpp"
 #include "../../utils/lazy_driver.hpp"
 #include "api.hpp"
 
@@ -16,6 +20,64 @@ uint64_t increase_seq_idx(const HGstream& stream, uint64_t& seq_idx) {
     HGGC_RUNTIME_CHECK(hggcStreamIsCapturing(stream, &status));
     EP_HOST_ASSERT(status == hggcStreamCaptureStatusNone and "Sequence indices do not support HGGC graph capture");
     return ++ seq_idx;
+}
+
+static bool supports_batch_mem_ops() {
+    const auto [major, minor] = runtime::get()->device.get_arch_pair();
+    return major * 10 + minor >= 89;
+}
+
+static void kernel_notify_and_wait(HGstream stream, const uint64_t value,
+                                   const std::vector<uint64_t*>& writes, const std::size_t write_offset, const int num_writes,
+                                   const std::vector<uint64_t*>& waits, const std::size_t wait_offset, const int num_waits) {
+    if (num_writes == 0 and num_waits == 0)
+        return;
+    EP_HOST_ASSERT(num_writes >= 0 and num_writes <= CopyEngineSignalList::kMaxSignals);
+    EP_HOST_ASSERT(num_waits >= 0 and num_waits <= CopyEngineSignalList::kMaxSignals);
+    CopyEngineSignalList write_list = {}, wait_list = {};
+    for (int i = 0; i < num_writes; ++i) {
+        EP_HOST_ASSERT(writes[write_offset + i] != nullptr);
+        write_list.pointers[i] = writes[write_offset + i];
+    }
+    for (int i = 0; i < num_waits; ++i) {
+        EP_HOST_ASSERT(waits[wait_offset + i] != nullptr);
+        wait_list.pointers[i] = waits[wait_offset + i];
+    }
+    const auto kernel = runtime::get()->compile("copy_engine_notify_and_wait", R"(
+#include <deep_ep/impls/comm/copy_engine.cuh>
+
+static void __instantiate_kernel() {
+    auto ptr = reinterpret_cast<void*>(&deep_ep::driver::notify_and_wait_kernel);
+}
+)");
+    const int threads = math::align(std::max(num_writes, num_waits), 32);
+    const runtime::LaunchOptions options {
+        .stream = stream,
+        .grid_dim = dim3(1, 1, 1),
+        .block_dim = dim3(threads, 1, 1),
+    };
+    const profiler::hgtx_range range([&] {
+        return fmt::format("[deepep]ce_sync nw:{} nr:{} x:{}", num_writes, num_waits, value);
+    }, options);
+    runtime::get()->launch(kernel, options, write_list, wait_list, num_writes, num_waits, value);
+}
+
+static void launch_kernel_mem_ops(HGstream stream, const uint64_t value,
+                                  const std::vector<uint64_t*>& writes, const std::vector<uint64_t*>& waits) {
+    constexpr auto capacity = CopyEngineSignalList::kMaxSignals;
+    if (writes.size() <= capacity and waits.size() <= capacity) {
+        kernel_notify_and_wait(stream, value, writes, 0, writes.size(), waits, 0, waits.size());
+        return;
+    }
+    // Large lists are chunked; all write kernels must be enqueued before any wait kernel.
+    for (std::size_t offset = 0; offset < writes.size(); offset += capacity) {
+        const int count = std::min<std::size_t>(capacity, writes.size() - offset);
+        kernel_notify_and_wait(stream, value, writes, offset, count, waits, 0, 0);
+    }
+    for (std::size_t offset = 0; offset < waits.size(); offset += capacity) {
+        const int count = std::min<std::size_t>(capacity, waits.size() - offset);
+        kernel_notify_and_wait(stream, value, writes, 0, 0, waits, offset, count);
+    }
 }
 
 static HGstreamBatchMemOpParams create_mem_op(
@@ -78,6 +140,10 @@ void copy_engine_push(const HGstream& stream,
 void copy_engine_sync(const HGstream& stream, const uint64_t& seq_idx,
                       const std::vector<uint64_t*>& write_signals,
                       const std::vector<uint64_t*>& wait_signals) {
+    if (not supports_batch_mem_ops()) {
+        launch_kernel_mem_ops(stream, seq_idx, write_signals, wait_signals);
+        return;
+    }
     // Write and wait signals
     std::vector<HGstreamBatchMemOpParams> ops(write_signals.size() + wait_signals.size());
     for (int i = 0; i < write_signals.size(); ++ i) {
@@ -91,6 +157,10 @@ void copy_engine_sync(const HGstream& stream, const uint64_t& seq_idx,
 }
 
 void copy_engine_wait(const HGstream& stream, const std::vector<uint64_t*>& signals, const uint64_t& target) {
+    if (not supports_batch_mem_ops()) {
+        launch_kernel_mem_ops(stream, target, {}, signals);
+        return;
+    }
     std::vector<HGstreamBatchMemOpParams> ops(signals.size());
     for (int i = 0; i < signals.size(); ++ i)
         ops[i] = create_mem_op(signals[i], target, HG_STREAM_MEM_OP_WAIT_VALUE_64, HG_STREAM_WAIT_VALUE_GEQ);

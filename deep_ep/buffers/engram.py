@@ -1,6 +1,5 @@
 import functools
 import os
-# from multiprocessing.reduction import DupFd  # Disabled: original hybrid/GIN_ONLY path.
 from typing import Callable, List, Optional, Tuple
 
 import torch
@@ -30,10 +29,10 @@ def _accept_legacy_storage_size(init):
 
 
 class EngramBuffer(BufferBase):
-    """GPU storage allocated and registered through PCCL; fetches use FULL GIN and no storage FD exchange.
+    """GPU fetch buffer 配合独立的 CPU/GPU storage shards。
 
-    ``allow_hybrid_mode`` keeps the logical-domain query semantics and does not enable the old
-    RAIL/GIN_ONLY storage protocol. CPU storage and RAIL-only communicators are explicitly rejected for now.
+    与上游一致：hybrid 模式交换 FD，并按 GIN minimum stride 连续映射与注册 storage 窗口。
+    host storage 需要支持 GIN-only 窗口的 PCCL headers 和匹配运行库。
     """
 
     # Common communication functions; refer to `deep_ep.comm` for usage.
@@ -55,8 +54,6 @@ class EngramBuffer(BufferBase):
                  sl_idx: Optional[int] = None,
                  num_gpu_timeout_secs: int = 100,
                  explicitly_destroy: bool = False):
-        if use_cpu_rdma_storage:
-            raise RuntimeError('PCCL DEFAULT Engram storage currently supports GPU memory only')
         self.group = group
         self.rank_idx = group.rank()
         self.num_ranks = group.size()
@@ -65,9 +62,8 @@ class EngramBuffer(BufferBase):
         self.use_cpu_rdma_storage = use_cpu_rdma_storage
         self.allow_hybrid_mode = allow_hybrid_mode
 
-        # PCCL registers this rank's main allocation and storage separately;
-        # no imported shard set is reserved.
-        num_registered_bytes = num_gpu_bytes + num_rdma_storage_bytes + (1 << 32)
+        num_max_local_ranks = int(os.getenv('EP_NUM_MAX_LOCAL_RANKS', 16)) if allow_hybrid_mode else 1
+        num_registered_bytes = num_gpu_bytes + num_rdma_storage_bytes * num_max_local_ranks + (1 << 32)
         num_total_gpu_bytes = torch.cuda.get_device_properties('cuda').total_memory
         if num_registered_bytes > num_total_gpu_bytes:
             os.environ['NCCL_WIN_STRIDE'] = str(align(num_registered_bytes, 1 << 32))
@@ -76,29 +72,11 @@ class EngramBuffer(BufferBase):
             'pass `num_allocated_qps` and `qp_depth` from `get_theoretical_config`'
         self.num_allocated_qps = num_allocated_qps
 
-        # Hybrid/GIN_ONLY storage FD exchange is disabled in the DEFAULT workaround.
-        # shared_comm = []
-        # if allow_hybrid_mode:
-        #     pid, fd = _C.EngramBuffer.create_shared_handle(num_rdma_storage_bytes, use_cpu_rdma_storage)
-        #     if debug:
-        #         print(f'Engram rank {self.rank_idx}: created storage FD', flush=True)
-        #     _, num_local_ranks = comm.get_physical_domain_size(group)
-        #     local_begin = self.rank_idx // num_local_ranks * num_local_ranks
-        #     local_end = local_begin + num_local_ranks
-        #     duplicates = {rank: DupFd(fd) for rank in range(local_begin, local_end) if rank != self.rank_idx}
-        #     gathered = [None] * self.num_ranks
-        #     dist.all_gather_object(gathered, (pid, fd, duplicates), group)
-        #     if debug:
-        #         print(f'Engram rank {self.rank_idx}: gathered storage FDs', flush=True)
-        #     for source_rank, (_, source_fd, peer_fds) in enumerate(gathered):
-        #         if not local_begin <= source_rank < local_end:
-        #             shared_comm.append((0, -1))
-        #         elif source_rank == self.rank_idx:
-        #             shared_comm.append((os.getpid(), source_fd))
-        #         else:
-        #             shared_comm.append((os.getpid(), peer_fds[self.rank_idx].detach()))
-        #     if debug:
-        #         print(f'Engram rank {self.rank_idx}: received storage FDs', flush=True)
+        shared_comm = []
+        if allow_hybrid_mode:
+            pid, fd = _C.EngramBuffer.create_shared_handle(num_rdma_storage_bytes, use_cpu_rdma_storage)
+            shared_comm = [None] * self.num_ranks
+            dist.all_gather_object(shared_comm, (pid, fd), group)
 
         super().__init__(explicitly_destroy)
         # register only GDAKI backend to accelerate init
@@ -111,7 +89,7 @@ class EngramBuffer(BufferBase):
             try:
                 self.runtime = _C.EngramBuffer(
                     self.rank_idx, self.num_ranks,
-                    self.nccl_comm_handle.get(),
+                    self.nccl_comm_handle.get(), shared_comm,
                     num_gpu_bytes, num_rdma_storage_bytes,
                     use_cpu_rdma_storage, allow_hybrid_mode,
                     sl_idx, num_allocated_qps, qp_depth,
@@ -166,7 +144,7 @@ class EngramBuffer(BufferBase):
         """
         Return the recommended `(num_qps, qp_depth, restrict_rd_atomic)`.
         Pass `restrict_rd_atomic` to the constructor to limit requester read atomics.
-        DEFAULT storage counts peers across the whole group, without merging by LSA domain.
+        与上游一致，按 GIN minimum stride 计算可访问的 storage peers。
         """
         nic_read_mpps = 90 if check_fast_rdma_atomic_support() else 45
         return _C.EngramBuffer.get_theoretical_config(

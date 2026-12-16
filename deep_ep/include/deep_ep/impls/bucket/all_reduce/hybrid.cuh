@@ -4,57 +4,30 @@
 #include <deep_ep/common/math.cuh>
 #include <deep_ep/common/ptx.cuh>
 #include <deep_ep/common/utils.cuh>
+#include <deep_ep/impls/bucket/lsa_reduce.cuh>
 #include <deep_ep/layout/bucket/workspace.cuh>
 
 namespace deep_ep::bucket {
 
-template <int kNumTileBytes>
-__device__ __forceinline__ void
-hybrid_ar_broadcast(const int8_t* src, float4* dst, int num_bytes, int8_t* smem,
-                    ptx::mbarrier* mbarrier, ptx::arrival_phase& phase) {
-    if (ptx::elect_one_sync()) {
-        const int count = min(kNumTileBytes, num_bytes);
-        ptx::cp_async_ca_warp(smem, src, mbarrier, count);
-        ptx::mbarrier_arrive_and_set_tx(mbarrier, count);
-    }
-    // Steady state of the pipeline
-    #pragma unroll 1
-    for (int offset = 0; offset < num_bytes; offset += kNumTileBytes) {
-        const int slot = (offset / kNumTileBytes) % 2;
-        const int count = min(kNumTileBytes, num_bytes - offset);
-        if (ptx::elect_one_sync()) {
-            ptx::mbarrier_wait_and_flip_phase(mbarrier, phase);
-            ptx::tma_store_wait_read();
-            if (offset + kNumTileBytes < num_bytes) {
-                const int next_count = min(kNumTileBytes, num_bytes - offset - kNumTileBytes);
-                ptx::cp_async_ca_warp(smem + (1 - slot) * kNumTileBytes, src + offset + kNumTileBytes, mbarrier, next_count);
-                ptx::mbarrier_arrive_and_set_tx(mbarrier, next_count);
-            }
-        }
-        __syncwarp();
-        if (ptx::elect_one_sync()) {
-            ptx::multimem_cp_async_bulk(dst + offset / sizeof(float4), smem + slot * kNumTileBytes, count);
-            ptx::tma_store_commit();
-        }
-        __syncwarp();
-    }
-    if (ptx::elect_one_sync())
-        ptx::tma_store_wait_read();
-    __syncwarp();
+// As in dispatch, load each source block once and broadcast it to the scale-up destinations.
+template <int kNumNVLRanks>
+__device__ __forceinline__ void hybrid_ar_broadcast(const int8_t* src, int8_t* const* lsa_buffers,
+                                                    const int64_t& offset, const int& num_bytes,
+                                                    const int& lane_idx, const int& nvl_rank_idx) {
+    lsa_broadcast<kNumNVLRanks>(src, lsa_buffers, offset, num_bytes, lane_idx, nvl_rank_idx);
 }
 
 template <int kNumRDMARanks, int kNumNVLRanks,
           int kNumSMs,
-          int kNumMultimemWarpsPerGroup, int kNumIssueWarps, int kNumReduceWarps, int kNumBroadcastWarps,
-          int kNumSmemBytesPerReduceWarp, int kNumSmemBytesPerBroadcastWarp,
+          int kNumLocalWarpsPerGroup, int kNumIssueWarps, int kNumReduceWarps, int kNumBroadcastWarps,
           int kNumQPs,
           int64_t kNumTimeoutCycles, bool kWithScale, int kContextIdx,
           int kNumChunkBytes,
-          int kNumMultimemWarps = kNumMultimemWarpsPerGroup * kNumIssueWarps,
-          int kNumThreads = (kNumMultimemWarps + kNumIssueWarps + kNumReduceWarps + kNumBroadcastWarps) * 32>
+          int kNumLocalWarps = kNumLocalWarpsPerGroup * kNumIssueWarps,
+          int kNumThreads = (kNumLocalWarps + kNumIssueWarps + kNumReduceWarps + kNumBroadcastWarps) * 32>
 __global__ void __launch_bounds__(kNumThreads, 1)
 hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
-                  void* workspace_ptr, void* buffer, void* buffer_multimem,
+                  void* workspace_ptr, void* buffer,
                   const float scale,
                   const int num_buckets,
                   const __grid_constant__ comm::BucketList buckets) {
@@ -66,35 +39,21 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
     EP_STATIC_ASSERT(kNumRDMARanks > 1 and kNumRDMARanks <= 128 and kNumNVLRanks > 1,
                      "Unsupported hybrid topology");
     EP_STATIC_ASSERT(kNumSMs >= 2 and kNumSlots > 0, "Invalid ring or SM count");
-    EP_STATIC_ASSERT(kNumSmemBytesPerReduceWarp > 0 and kNumSmemBytesPerReduceWarp % ptx::kNumVectorAlignBytes == 0,
-                     "Invalid shared memory size per reduce warp");
     EP_STATIC_ASSERT(kNumSignalSlots <= layout::AllReduceSignals::kNumTotalSlots,
                      "Hybrid all-reduce signals exceed the workspace");
 
     // Warp roles
-    constexpr int kMultimemUnroll = 16;
-    constexpr int kNumBroadcastTileBytes = kNumSmemBytesPerBroadcastWarp / 2;
-    EP_STATIC_ASSERT(kNumSmemBytesPerBroadcastWarp > 0 and
-                     kNumSmemBytesPerBroadcastWarp % (2 * ptx::kNumVectorAlignBytes) == 0,
-                     "Invalid shared memory size per broadcast warp");
     constexpr int kNumEmissionLanes = 8;
     constexpr int kNumPartitions = kNumBroadcastWarps / kNumReduceWarps;
-    EP_STATIC_ASSERT(kNumMultimemWarps % 4 == 0 and (kNumIssueWarps + kNumReduceWarps + kNumBroadcastWarps) % 4 == 0,
+    EP_STATIC_ASSERT(kNumLocalWarps % 4 == 0 and (kNumIssueWarps + kNumReduceWarps + kNumBroadcastWarps) % 4 == 0,
                      "Invalid warp groups");
     EP_STATIC_ASSERT(kNumBroadcastWarps >= kNumReduceWarps and kNumBroadcastWarps % kNumReduceWarps == 0 and
                      kNumPartitions <= kNumRDMARanks and math::constexpr_ceil_div(kNumRDMARanks, kNumPartitions) <= 32,
                      "Each broadcast lane must own at most one AG stream");
 
-    // Registers
-    constexpr int kNumMultimemRegisters = 176;
-    constexpr int kNumOtherRegisters = 144;
-    EP_STATIC_ASSERT(32 * (kNumMultimemWarps * kNumMultimemRegisters +
-                          (kNumIssueWarps + kNumReduceWarps + kNumBroadcastWarps) * kNumOtherRegisters) <= 65536 - 2048,
-                     "Register redistribution exceeds the CTA pool");
-
     // Barriers
-    constexpr int kMultimemBarrierBaseIdx = 1;
-    EP_STATIC_ASSERT(kNumIssueWarps > 0 and kMultimemBarrierBaseIdx + kNumIssueWarps - 1 < 16,
+    constexpr int kLocalBarrierBaseIdx = 1;
+    EP_STATIC_ASSERT(kNumIssueWarps > 0 and kLocalBarrierBaseIdx + kNumIssueWarps - 1 < 16,
                      "Invalid named barrier count");
 
     // Indices
@@ -107,15 +66,14 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
 
     // Init Gin
     constexpr int kNumChannels = kNumIssueWarps + kNumReduceWarps;
-    const int channel_idx = warp_idx < kNumMultimemWarps ?
-        warp_idx / kNumMultimemWarpsPerGroup : (warp_idx - kNumMultimemWarps) % kNumChannels;
+    const int channel_idx = warp_idx < kNumLocalWarps ?
+        warp_idx / kNumLocalWarpsPerGroup : (warp_idx - kNumLocalWarps) % kNumChannels;
     const auto [qp_idx, sharing_mode] =
         comm::get_qp_mode<kNumSMs, kNumQPs, kNumChannels>(sm_idx, channel_idx);
     const comm::PCCLGin gin(pccl_dev_comm, window, qp_idx, sharing_mode);
 
-    // Shared memory and mbarriers
-    extern __shared__ __align__(ptx::kNumVectorAlignBytes) int8_t smem[];
-    __shared__ __align__(8) uint64_t mbarriers[kNumReduceWarps + kNumBroadcastWarps];
+    __shared__ int8_t* lsa_buffers[kNumNVLRanks];
+    get_lsa_buffers<kNumNVLRanks>(gin, buffer, lsa_buffers, thread_idx);
 
     auto& workspace = *static_cast<layout::BucketWorkspace*>(workspace_ptr);
     auto& signals = workspace.signals[kContextIdx].all_reduce;
@@ -132,8 +90,6 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
     constexpr int kNumSignalVecs = math::constexpr_ceil_div(kNumSignalSlots * sizeof(int64_t), sizeof(int4));
     for (int i = sm_idx * kNumThreads + thread_idx; i < kNumSignalVecs; i += kNumSMs * kNumThreads)
         reinterpret_cast<int4*>(&signals)[i] = make_int4(0, 0, 0, 0);
-    if (thread_idx < kNumReduceWarps + kNumBroadcastWarps)
-        ptx::mbarrier_init_with_fence(reinterpret_cast<ptx::mbarrier*>(mbarriers + thread_idx), 1);
 
     comm::gpu_barrier<true, kNumRDMARanks, kNumNVLRanks,
                       kNumSMs, kNumThreads, kNumQPs,
@@ -142,35 +98,28 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
         sm_idx, thread_idx);
 
     // Different warp roles
-    if (warp_idx < kNumMultimemWarps) {
+    if (warp_idx < kNumLocalWarps) {
         // Intra-node reduction
-        ptx::warpgroup_reg_realloc<kNumMultimemRegisters, kNumThreads>();
-        const int group_idx = warp_idx / kNumMultimemWarpsPerGroup;
-        const int group_thread_idx = (warp_idx % kNumMultimemWarpsPerGroup) * 32 + lane_idx;
+        const int group_idx = warp_idx / kNumLocalWarpsPerGroup;
+        const int group_warp_idx = warp_idx % kNumLocalWarpsPerGroup;
         const int global_group_idx = sm_idx * kNumIssueWarps + group_idx;
         auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumNVLRanks * kNumGlobalIssueWarps>(
             num_buckets, buckets, nvl_rank_idx + kNumNVLRanks * global_group_idx);
         while (iterator.next()) {
-            const auto src = math::advance_ptr<const float4>(buffer_multimem, iterator.bucket.offset + iterator.chunk_offset_in_bucket);
-            const auto dst = math::advance_ptr<float4>(buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket);
-            const int num_vecs = iterator.num_chunk_bytes / static_cast<int>(sizeof(float4));
-            const auto load = [](const float4* ptr, const int& lhs = 1, const int& rhs = 0) {
-                return ptx::multimem_ld_reduce_add_f32_with_gt_pred(ptr, lhs, rhs);
-            };
-            const auto store = [](float4* ptr, const float4& value, const int& lhs = 1, const int& rhs = 0) {
-                ptx::st_with_gt_pred(ptr, value, lhs, rhs);
-            };
-            const auto process = [&](const float4& value) { return kWithScale ? ptx::fmul4(value, scale) : value; };
-            utils::iterate_ld_st<kNumMultimemWarpsPerGroup, 32, kMultimemUnroll>(
-                group_thread_idx, num_vecs, src, dst, load, store, process);
+            const auto local_buffer = lsa_buffers[nvl_rank_idx];
+            lsa_reduce<kNumNVLRanks, kNumLocalWarpsPerGroup, 4, 2, kWithScale>(
+                lsa_buffers, nvl_rank_idx, group_warp_idx, lane_idx,
+                iterator.bucket.offset + iterator.chunk_offset_in_bucket, iterator.num_chunk_bytes, scale,
+                [=](const int64_t& offset, uint4& value) { ptx::bulk_store_local_cg(local_buffer + offset, value); },
+                [=](const int64_t& offset, const float4& value) { *reinterpret_cast<float4*>(local_buffer + offset) = value; });
+            ptx::tma_store_wait();
             // Notify the issue warp
-            ptx::named_barrier_unaligned<(kNumMultimemWarpsPerGroup + 1) * 32>(kMultimemBarrierBaseIdx + group_idx);
+            ptx::named_barrier_unaligned<(kNumLocalWarpsPerGroup + 1) * 32>(kLocalBarrierBaseIdx + group_idx);
         }
     } else {
-        ptx::warpgroup_reg_realloc<kNumOtherRegisters, kNumThreads>();
-        if (warp_idx < kNumMultimemWarps + kNumIssueWarps) {
+        if (warp_idx < kNumLocalWarps + kNumIssueWarps) {
             // RS Issue warp
-            const int group_idx = warp_idx - kNumMultimemWarps;
+            const int group_idx = warp_idx - kNumLocalWarps;
             const int global_group_idx = sm_idx * kNumIssueWarps + group_idx;
             auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumNVLRanks * kNumGlobalIssueWarps>(
                 num_buckets, buckets, nvl_rank_idx + kNumNVLRanks * global_group_idx);
@@ -192,27 +141,24 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                     });
                 }
                 // Wait for the group's intra-node reduction
-                ptx::named_barrier_unaligned<(kNumMultimemWarpsPerGroup + 1) * 32>(kMultimemBarrierBaseIdx + group_idx);
+                ptx::named_barrier_unaligned<(kNumLocalWarpsPerGroup + 1) * 32>(kLocalBarrierBaseIdx + group_idx);
                 if (ptx::elect_one_sync()) {
                     auto* tail = rs_tail + rdma_rank_idx * kNumSlots + slot;
                     if (owner == rdma_rank_idx) {
-                        ptx::red_add_rel_gpu(tail, 1);
+                        ptx::red_add_rel_sys(tail, static_cast<int64_t>(1));
                     } else {
                         gin.put<pcclTeamTagRail>(
                             chunks.get_chunk_ptr(rdma_rank_idx, slot), math::advance_ptr<void>(buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket),
                             iterator.num_chunk_bytes, owner, 0,
-                            pcclGin_StrongVASignalAdd{window, gin.get_sym_offset(tail), 1});
+                            pcclGin_VASignalAdd(window, gin.get_sym_offset(tail), 1));
                     }
                 }
                 __syncwarp();
             }
-        } else if (warp_idx < kNumMultimemWarps + kNumChannels) {
+        } else if (warp_idx < kNumLocalWarps + kNumChannels) {
             // Reduce warps: Accumulate remote chunks and send fully reduced chunks back
-            const int reduce_warp_idx = warp_idx - kNumMultimemWarps - kNumIssueWarps;
+            const int reduce_warp_idx = warp_idx - kNumLocalWarps - kNumIssueWarps;
             const int global_reduce_warp_idx = sm_idx * kNumReduceWarps + reduce_warp_idx;
-            const auto mbarrier = reinterpret_cast<ptx::mbarrier*>(mbarriers + reduce_warp_idx);
-            const auto shared = smem + reduce_warp_idx * kNumSmemBytesPerReduceWarp;
-            ptx::arrival_phase phase = 0;
             auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumNVLRanks * kNumRDMARanks * kNumGlobalReduceWarps>(
                 num_buckets, buckets, nvl_rank_idx + kNumNVLRanks * (rdma_rank_idx + kNumRDMARanks * global_reduce_warp_idx));
             while (iterator.next()) {
@@ -235,28 +181,19 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                     });
                 }
                 __syncwarp();
-                if (ptx::elect_one_sync()) {
-                    #pragma unroll 1
-                    for (int step = 0; step < kNumRDMARanks; ++ step) {
-                        const int source = (rdma_rank_idx + step) % kNumRDMARanks;
-                        const auto src = step == 0 ? input : chunks.get_chunk_ptr(source, slot);
-                        #pragma unroll 1
-                        for (int offset = 0; offset < iterator.num_chunk_bytes; offset += kNumSmemBytesPerReduceWarp) {
-                            const int count = min(kNumSmemBytesPerReduceWarp, iterator.num_chunk_bytes - offset);
-                            ptx::tma_store_wait();
-                            ptx::cp_async_ca_warp(shared, math::advance_ptr<const void>(src, offset), mbarrier, count);
-                            ptx::mbarrier_arrive_and_set_tx(mbarrier, count);
-                            ptx::mbarrier_wait_and_flip_phase(mbarrier, phase);
-                            if (step == 0)
-                                ptx::store_smem_warp(math::advance_ptr<void>(out, offset), shared, count);
-                            else
-                                ptx::tma_store_reduce_add_f32(math::advance_ptr<float>(out, offset), shared, count);
-                            ptx::tma_store_commit();
-                        }
-                        ptx::tma_store_wait();
-                    }
-                    ptx::red_add_rel_gpu(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx, 1);
+                // Copy the local partial sum, then add received node shards in the original order.
+                ptx::bulk_copy_warp<int4, 4, false>(static_cast<const int4*>(input), static_cast<int4*>(out),
+                                                  iterator.num_chunk_bytes / sizeof(int4), lane_idx);
+                for (int step = 1; step < kNumRDMARanks; ++ step) {
+                    const int source = (rdma_rank_idx + step) % kNumRDMARanks;
+                    reduce_add_local<false>(out, chunks.get_chunk_ptr(source, slot),
+                                            iterator.num_chunk_bytes, scale, lane_idx);
                 }
+                ptx::tma_store_wait();
+                __syncwarp();
+                if (ptx::elect_one_sync())
+                    ptx::red_add_rel_sys(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx,
+                                        static_cast<int64_t>(1));
                 __syncwarp();
 
                 #pragma unroll 1
@@ -265,13 +202,13 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                     gin.put<pcclTeamTagRail>(
                         math::advance_ptr<void>(buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket),
                         out, iterator.num_chunk_bytes, peer, 0,
-                        pcclGin_StrongVASignalAdd{window, gin.get_sym_offset(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx), 1});
+                        pcclGin_VASignalAdd(window, gin.get_sym_offset(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx), 1));
                 }
                 __syncwarp();
             }
         } else {
             // Intra-node broadcast
-            const int broadcast_warp_idx = warp_idx - kNumMultimemWarps - kNumChannels;
+            const int broadcast_warp_idx = warp_idx - kNumLocalWarps - kNumChannels;
             const int global_reduce_warp_idx = sm_idx * kNumReduceWarps + broadcast_warp_idx % kNumReduceWarps;
             // Each broadcast warp watches a contiguous range of peers
             const int partition_idx = broadcast_warp_idx / kNumReduceWarps;
@@ -284,9 +221,6 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
             iterator.next();
             const int length = peer < peer_end and iterator.chunk_idx < iterator.num_total_chunks
                 ? (iterator.num_total_chunks - 1 - iterator.chunk_idx) / kStride + 1 : 0;
-            const auto mbarrier = reinterpret_cast<ptx::mbarrier*>(mbarriers + kNumReduceWarps + broadcast_warp_idx);
-            const auto shared = smem + kNumReduceWarps * kNumSmemBytesPerReduceWarp + broadcast_warp_idx * 2 * kNumBroadcastTileBytes;
-            ptx::arrival_phase phase = 0;
             int delivered = 0;
 
             while (ptx::any(delivered < length)) {
@@ -321,10 +255,9 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                     const auto src = owner == rdma_rank_idx
                         ? static_cast<const int8_t*>(chunks.get_chunk_ptr(rdma_rank_idx, slot))
                         : math::advance_ptr<const int8_t>(buffer, offset);
-                    hybrid_ar_broadcast<kNumBroadcastTileBytes>(
-                        src, math::advance_ptr<float4>(buffer_multimem, offset), num_bytes, shared, mbarrier, phase);
+                    hybrid_ar_broadcast<kNumNVLRanks>(src, lsa_buffers, offset, num_bytes, lane_idx, nvl_rank_idx);
                     if (ptx::elect_one_sync())
-                        ptx::red_add_rel_gpu(bcst_head + owner * kNumSlots + slot, 1);
+                        ptx::red_add_rel_sys(bcst_head + owner * kNumSlots + slot, static_cast<int64_t>(1));
                     __syncwarp();
                     ready &= ready - 1;
                 }

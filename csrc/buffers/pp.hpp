@@ -56,7 +56,7 @@ public:
         const auto [num_rdma_ranks, _] = comm::get_physical_domain_size(pccl_comm);
         const auto num_allocated_qps = num_rdma_ranks == 1 ? 1 : kNumMaxQPs / num_rdma_ranks;
         context = std::make_shared<comm::Context>(
-            pccl_comm, num_ranks, rank_idx,
+            pccl_comm, symmetric::shared_comm_t{}, num_ranks, rank_idx,
             num_workspace_bytes, num_storage_bytes, 0, true,
             false, sl_idx, num_allocated_qps,
             0, 0, num_gpu_timeout_secs, false);

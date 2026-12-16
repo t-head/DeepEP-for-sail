@@ -213,6 +213,13 @@ __forceinline__ __device__ void bulk_load_cg(uint4& val, const void* ptr) {
     val = __ppu_global_ldcg_bulk_b32x4(ptr);
 }
 
+// Peer memory over ICNLink, with rtmd=1 as in PCCL's symmetric reduce kernels
+// NOTES: lane `l` component `c` holds word `l + 32 c` of the 512 bytes at `ptr`, the same mapping as the local
+// bulk load/store, for any 16-byte-aligned `ptr`
+__forceinline__ __device__ void bulk_load_remote(uint4& val, const void* ptr) {
+    val = __ppu_remote_load_bulk_b32x4(ptr, 1);
+}
+
 __forceinline__ __device__ void bulk_store_remote_cg(void* ptr, uint4& val) {
     __ppu_remote_store_bulk_volatile_b32x4(ptr, val);
 }
@@ -594,6 +601,12 @@ __forceinline__ __device__ void named_barrier(const int& idx) {
     asm volatile("ppu.bar.sync %0, %1;" ::"r"(idx), "r"(kNumThreads));
 }
 
+// Different warp roles rendezvous at different call sites; every participating lane must arrive.
+template <int kNumThreads>
+__forceinline__ __device__ void named_barrier_unaligned(const int& idx) {
+    asm volatile("ppu.bar.sync %0, %1;" :: "r"(idx), "r"(kNumThreads) : "memory");
+}
+
 /// LD/ST instructions
 __forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, const int& value, const L2CacheHint& cache_hint = L2CacheHint::kEvictFirst) {
     int4 ret = make_int4(0, 0, 0, 0);
@@ -650,6 +663,48 @@ __forceinline__ __device__ void st_with_gez_pred(dtype_t* ptr, dtype_t value, co
         "}"
         :: "l"(ptr), "r"(view), "r"(condition)
         : "memory");
+}
+
+// Loads `ptr` only if `lhs > rhs`, zeros otherwise; `.cg` keeps reused receive slots out of L1
+__forceinline__ __device__ float4 ld_with_gt_pred(const float4* ptr, const int& lhs = 1, const int& rhs = 0) {
+    float4 ret = make_float4(0, 0, 0, 0);
+    asm volatile(
+        "{\n\t"
+        "  .reg .pred p;\n\t"
+        "  ppu.cmpp.gt.s32 p, %5, %6;\n\t"
+        "  @p ppu.ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];\n\t"
+        "}"
+        : "+f"(ret.x), "+f"(ret.y), "+f"(ret.z), "+f"(ret.w)
+        : "l"(ptr), "r"(lhs), "r"(rhs)
+        : "memory");
+    return ret;
+}
+
+__forceinline__ __device__ void st_with_gt_pred(float4* ptr, const float4& value, const int& lhs = 1, const int& rhs = 0) {
+    asm volatile(
+        "{\n\t"
+        "  .reg .pred p;\n\t"
+        "  ppu.cmpp.gt.s32 p, %5, %6;\n\t"
+        "  @p ppu.st.global.v4.f32 [%0], {%1, %2, %3, %4};\n\t"
+        "}"
+        :: "l"(ptr), "f"(value.x), "f"(value.y), "f"(value.z), "f"(value.w), "r"(lhs), "r"(rhs)
+        : "memory");
+}
+
+__forceinline__ __device__ longlong4_t ld_with_gt_pred(const longlong4_t* ptr, const int& lhs = 1, const int& rhs = 0) {
+    longlong4_t value{};
+    auto* parts = reinterpret_cast<float4*>(&value);
+    const auto* src = reinterpret_cast<const float4*>(ptr);
+    parts[0] = ld_with_gt_pred(src, lhs, rhs);
+    parts[1] = ld_with_gt_pred(src + 1, lhs, rhs);
+    return value;
+}
+
+__forceinline__ __device__ void st_with_gt_pred(longlong4_t* ptr, const longlong4_t& value, const int& lhs = 1, const int& rhs = 0) {
+    auto* dst = reinterpret_cast<float4*>(ptr);
+    const auto* parts = reinterpret_cast<const float4*>(&value);
+    st_with_gt_pred(dst, parts[0], lhs, rhs);
+    st_with_gt_pred(dst + 1, parts[1], lhs, rhs);
 }
 
 template <typename dtype_t>
@@ -834,6 +889,14 @@ __device__ __forceinline__ int warp_inclusive_sum(int value, const int& lane_idx
 
 __device__ __forceinline__ float2 fadd2(const float2& a, const float2& b) {
     return {a.x + b.x, a.y + b.y};
+}
+
+__device__ __forceinline__ float4 fadd4(const float4& a, const float4& b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+}
+
+__device__ __forceinline__ float4 fmul4(const float4& a, const float& b) {
+    return {a.x * b, a.y * b, a.z * b, a.w * b};
 }
 
 __device__ __forceinline__ void accumulate(float2& a, ppu_bfloat162 b) {

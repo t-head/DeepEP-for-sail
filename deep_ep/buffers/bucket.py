@@ -249,13 +249,14 @@ class BucketBuffer(BufferBase):
             if num_rdma_ranks == 1 and num_nvl_ranks > 1:
                 dst_gbs = get_nvlink_gbs() / num_nvl_ranks
                 num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
-                return align(max(6, math.ceil(num_sms)), 2)
+                # Per-peer register reduction needs more parallel warps; eight M890P ranks saturate near 16 SMs.
+                return align(max(16, math.ceil(num_sms)), 2)
 
             # Hybrid
             if num_nvl_ranks > 1 and num_rdma_ranks > 1:
                 dst_gbs = min(get_nvlink_gbs() / num_nvl_ranks,
                               get_rdma_gbs() * num_rdma_ranks / (num_rdma_ranks - 1))
-                # Multimem and local reduction each require one read and one write.
+                # Scale-up and scale-out reductions consume separate read/write passes.
                 num_sms = max(2 * dst_gbs / get_sm_read_gbs(),
                               2 * dst_gbs / get_sm_write_gbs())
                 return align(max(8, math.ceil(num_sms * 1.2)), 2)
@@ -272,7 +273,7 @@ class BucketBuffer(BufferBase):
             if num_rdma_ranks > 1 and num_nvl_ranks > 1:
                 dst_gbs = min(get_nvlink_gbs() / num_nvl_ranks,
                               get_rdma_gbs() * num_rdma_ranks / (2 * (num_rdma_ranks - 1)))
-                # Multimem reduction, RDMA reduction and broadcast each require one read and one write.
+                # Scale-up reduction, scale-out reduction and broadcast each read and write data.
                 num_sms = max(3 * dst_gbs / get_sm_read_gbs(),
                               3 * dst_gbs / get_sm_write_gbs())
                 return align(max(6, math.ceil(num_sms)), 2)
@@ -281,7 +282,8 @@ class BucketBuffer(BufferBase):
             if num_rdma_ranks == 1 and num_nvl_ranks > 1:
                 dst_gbs = get_nvlink_gbs() / num_nvl_ranks
                 num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
-                return align(max(4, math.ceil(num_sms)), 2)
+                # Scale-up reduction plus per-peer broadcast; eight M890P ranks saturate near 8 SMs.
+                return align(max(8, math.ceil(num_sms)), 2)
 
             # RDMA
             if num_nvl_ranks == 1 and num_rdma_ranks > 1:

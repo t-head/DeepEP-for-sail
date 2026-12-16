@@ -64,21 +64,19 @@ std::tuple<int, int> get_logical_domain_size(const int64_t& pccl_comm, const boo
             allow_hybrid_mode ? num_nvl_ranks : num_rdma_ranks * num_nvl_ranks};
 }
 
-#if 0
-
 std::tuple<int, int> get_gin_min_stride(const int64_t& pccl_comm) {
     const auto comm = reinterpret_cast<pcclComm_t>(pccl_comm);
     const int num_ranks = pcclTeamWorld(comm).nRanks;
     pcclCommProperties props = PCCL_COMM_PROPERTIES_INITIALIZER;
     PCCL_CHECK(pcclCommQueryProperties(comm, &props));
-    const int stride = pcclTeamLsa(comm).nRanks;
+    EP_HOST_ASSERT(props.devCommRuntimeVersionSize == sizeof(pcclDevComm_t) and
+                   "PCCL device API headers/runtime mismatch");
+    const int stride = props.ginMinStride;
     EP_HOST_ASSERT(stride > 0 and num_ranks % stride == 0);
-    EP_HOST_ASSERT(stride == 1 or props.railedGinType != PCCL_GIN_TYPE_NONE);
     return {stride, num_ranks / stride};
 }
-#endif
 
-Context::Context(const int64_t& pccl_comm,
+Context::Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& shared_comm,
                  const int& num_ranks, const int& rank_idx,
                  const int64_t& num_workspace_bytes,
                  const int64_t& num_gpu_buffer_bytes,
@@ -103,10 +101,8 @@ Context::Context(const int64_t& pccl_comm,
     EP_HOST_ASSERT(num_gpu_buffer_bytes >= 0 and num_gpu_buffer_bytes % kNumAllocationAlignmentBytes == 0);
     EP_HOST_ASSERT(num_rdma_storage_bytes >= 0 and num_rdma_storage_bytes % kNumAllocationAlignmentBytes == 0);
     const bool with_storage = num_rdma_storage_bytes > 0;
-    EP_HOST_ASSERT((not with_storage or not use_cpu_rdma_storage) and
-                   "PCCL DEFAULT Engram storage currently supports GPU memory only");
     EP_HOST_ASSERT((not with_storage or get_env("EP_DISABLE_GIN", 0) == 0) and
-                   "PCCL DEFAULT Engram storage requires GIN");
+                   "Engram storage requires GIN");
 
     num_gpu_timeout_cycles = static_cast<int64_t>(num_gpu_timeout_secs) * runtime::get()->device.get_clock_rate();
     int pccl_runtime_version;
@@ -126,13 +122,10 @@ Context::Context(const int64_t& pccl_comm,
     // Query props
     pcclCommProperties props = PCCL_COMM_PROPERTIES_INITIALIZER;
     PCCL_CHECK(pcclCommQueryProperties(comm, &props));
-    // Each rank registers its own allocation in the DEFAULT storage window;
-    // local peer storages are no longer merged.
-    // Fetching an arbitrary world rank requires FULL GIN; reject before allocation
-    // or registration when the capability is unavailable.
-    EP_HOST_ASSERT((not with_storage or props.ginType == PCCL_GIN_TYPE_GDAKI) and
-                   "PCCL DEFAULT Engram storage requires FULL GDAKI GIN; RAIL-only communicators are unsupported");
-    const bool use_railed_gin = allow_hybrid_mode and not with_storage;
+    // 包版本可能相同；新 headers 配旧运行库时，新增属性仍为零，必须提前拒绝。
+    EP_HOST_ASSERT(props.devCommRuntimeVersionSize == sizeof(pcclDevComm_t) and
+                   "PCCL device API headers/runtime mismatch; load the PCCL library used to build DeepEP");
+    const bool use_railed_gin = allow_hybrid_mode;
     // PPU has no multimem; when requested, bucket uses explicit
     // peer reduction/broadcast.
     const bool use_native_multimem = enable_lsa_multimem and backend::kHasNativeMultimem;
@@ -147,15 +140,22 @@ Context::Context(const int64_t& pccl_comm,
             (use_railed_gin ? props.railedGinType : props.ginType) != PCCL_GIN_TYPE_NONE and
             "PCCL GIN is unavailable. This is usually due to a network configuration issue, "
             "such as `allow_hybrid_mode=0` (disable direct RDMA kernels) in multi-plane network.");
-        EP_HOST_ASSERT((use_railed_gin ? props.railedGinType : props.ginType) == PCCL_GIN_TYPE_GDAKI and
-                       "DeepEP requires the PCCL GDAKI backend");
+        EP_HOST_ASSERT(props.ginSupport[PCCL_GIN_TYPE_GDAKI] and "DeepEP requires the PCCL GDAKI backend");
+        gin_min_stride = props.ginMinStride;
+        EP_HOST_ASSERT(gin_min_stride > 0 and num_ranks % gin_min_stride == 0);
+        reqs.ginType = PCCL_GIN_TYPE_GDAKI;
         reqs.ginContextCount = num_allocated_qps;
         reqs.ginExclusiveContexts = true;
         reqs.ginQueueDepth = qp_depth > 0 ? qp_depth : kDefaultQPDepth;
 
         // Customized RDMA barrier needs extra signals
         reqs.ginSignalCount = num_ranks + 2 * 2;
-        reqs.ginConnectionType = use_railed_gin ? PCCL_GIN_CONNECTION_RAIL : PCCL_GIN_CONNECTION_FULL;
+        if (allow_hybrid_mode and with_storage) {
+            reqs.ginCustomStride = gin_min_stride;
+            reqs.ginConnectionType = PCCL_GIN_CONNECTION_CUSTOM_STRIDE;
+        } else {
+            reqs.ginConnectionType = use_railed_gin ? PCCL_GIN_CONNECTION_RAIL : PCCL_GIN_CONNECTION_FULL;
+        }
 
         // SL index
         if (std::getenv("EP_DEFAULT_RDMA_SL") != nullptr)
@@ -165,8 +165,8 @@ Context::Context(const int64_t& pccl_comm,
         if (std::getenv("EP_OVERRIDE_RDMA_SL") != nullptr)
             reqs.ginTrafficClass = get_env<int>("EP_OVERRIDE_RDMA_SL");
     }
-    // PCCL passes the device-comm structure by value; the current ABI
-    // has no dynamically sized runtime-version structure.
+    // PCCL device-comm 仍按值传递；通过属性检查保证布局匹配。
+    reqs.useRuntimeVersion = true;
     EP_HOST_ASSERT(PCCL_VERSION_CODE == pccl_runtime_version and
                    "PCCL compile-time and runtime versions must match; rebuild DeepEP for the loaded PCCL");
     PCCL_CHECK(pcclDevCommCreate(comm, &reqs, &dev_comm));
@@ -208,22 +208,13 @@ Context::Context(const int64_t& pccl_comm,
     }
     EP_HOST_ASSERT(num_scaleout_ranks <= kNumMaxScaleoutRanks and num_scaleup_ranks <= kNumMaxScaleupRanks);
     is_scaleup_nvlink = num_scaleup_ranks == num_nvl_ranks;
-    // Keep the logical-domain query semantics, but storage peers/window indices
-    // always use world rank with stride 1.
-    gin_min_stride = with_storage ? 1 : (allow_hybrid_mode ? num_nvl_ranks : 1);
-    EP_HOST_ASSERT((not with_storage or not dev_comm.ginIsRailed) and
-                   "PCCL DEFAULT Engram storage requires a FULL GIN device communicator");
 
     if (main_context == nullptr) {
-#if 0
         symmetric_memory = symmetric::alloc(
             math::checked_add(num_workspace_bytes, num_gpu_buffer_bytes), num_rdma_storage_bytes,
             use_cpu_rdma_storage,
             allow_hybrid_mode, gin_min_stride, rank_idx / gin_min_stride,
             shared_comm);
-#endif
-        symmetric_memory = symmetric::alloc(
-            math::checked_add(num_workspace_bytes, num_gpu_buffer_bytes), num_rdma_storage_bytes);
     } else {
         EP_HOST_ASSERT(not main_context->finalized);
         EP_HOST_ASSERT(main_context->num_workspace_bytes == num_workspace_bytes and
@@ -240,7 +231,7 @@ Context::Context(const int64_t& pccl_comm,
     // NOTES: `pcclCommWindowRegister` is collective: it internally calls bootstrapBarrier
     // across all ranks, so no explicit barrier is needed after this call.
     raw_window_ptr = this->symmetric_memory->ptr;
-    const int main_window_flags = with_storage ? PCCL_WIN_DEFAULT : PCCL_WIN_STRICT_ORDERING;
+    constexpr int main_window_flags = PCCL_WIN_STRICT_ORDERING;
     PCCL_CHECK(pcclCommWindowRegister(comm, raw_window_ptr, symmetric_memory->num_sym_bytes, &window, main_window_flags));
     if (get_env<int>("EP_BUFFER_DEBUG")) {
         printf("DeepEP rank %d: main window ready\n", rank_idx);
@@ -253,55 +244,29 @@ Context::Context(const int64_t& pccl_comm,
     if (main_context == nullptr)
         HGGC_RUNTIME_CHECK(hggcMemset(workspace, 0, num_workspace_bytes));
 
-#if 0
-#ifndef PCCL_WIN_GIN_ONLY
-    EP_HOST_ASSERT((num_rdma_storage_bytes == 0 or (gin_min_stride == 1 and num_rdma_ranks == 1)) and
-                   "RDMA storage across LSA domains requires PCCL_WIN_GIN_ONLY window registration");
-#endif
-    if (num_rdma_storage_bytes > 0) {
+    if (with_storage) {
+        // 与上游一致：连续 VA 的 storage 段按 GIN stride 分片注册。
         auto* storage_base_ptr = math::advance_ptr(symmetric_memory->ptr, symmetric_memory->num_sym_bytes);
         const auto storage_stride_bytes = symmetric_memory->rdma_storage_stride_bytes;
         EP_HOST_ASSERT(storage_stride_bytes >= num_rdma_storage_bytes);
+        EP_HOST_ASSERT(allow_hybrid_mode or gin_min_stride == 1);
         local_rdma_storage_ptr = math::advance_ptr(
             storage_base_ptr, (rank_idx % gin_min_stride) * storage_stride_bytes);
         rdma_storage_windows.resize(gin_min_stride, nullptr);
-#ifdef PCCL_WIN_GIN_ONLY
-        constexpr int storage_window_flags = PCCL_WIN_GIN_ONLY;
-#else
-        constexpr int storage_window_flags = PCCL_WIN_STRICT_ORDERING;
-#endif
         for (int i = 0; i < gin_min_stride; ++ i) {
             auto* storage_ptr = math::advance_ptr(storage_base_ptr, i * storage_stride_bytes);
             PCCL_CHECK(pcclCommWindowRegister(
                 comm, storage_ptr, num_rdma_storage_bytes,
-                &rdma_storage_windows[i], storage_window_flags));
+                &rdma_storage_windows[i], PCCL_WIN_GIN_ONLY));
             if (get_env<int>("EP_BUFFER_DEBUG")) {
-                printf("DeepEP rank %d: storage window %d ready\n", rank_idx, i);
+                printf("DeepEP rank %d: GIN-only storage window %d ready (stride=%d)\n", rank_idx, i, gin_min_stride);
                 fflush(stdout);
             }
         }
-        HGGC_RUNTIME_CHECK(hggcMalloc(reinterpret_cast<void**>(&rdma_storage_windows_gpu), sizeof(pcclWindow_t) * gin_min_stride));
+        const auto table_bytes = sizeof(pcclWindow_t) * rdma_storage_windows.size();
+        HGGC_RUNTIME_CHECK(hggcMalloc(reinterpret_cast<void**>(&rdma_storage_windows_gpu), table_bytes));
         HGGC_RUNTIME_CHECK(hggcMemcpy(
-            rdma_storage_windows_gpu, rdma_storage_windows.data(),
-            sizeof(pcclWindow_t) * gin_min_stride, hggcMemcpyHostToDevice));
-    }
-#endif
-    if (with_storage) {
-        local_rdma_storage_ptr = symmetric_memory->storage_ptr;
-        EP_HOST_ASSERT(local_rdma_storage_ptr != nullptr);
-        rdma_storage_windows.resize(1, nullptr);
-        PCCL_CHECK(pcclCommWindowRegister(
-            comm, local_rdma_storage_ptr, num_rdma_storage_bytes,
-            &rdma_storage_windows[0], PCCL_WIN_DEFAULT));
-        if (get_env<int>("EP_BUFFER_DEBUG")) {
-            printf("DeepEP rank %d: DEFAULT storage window ready (FULL GIN)\n", rank_idx);
-            fflush(stdout);
-        }
-
-        HGGC_RUNTIME_CHECK(hggcMalloc(reinterpret_cast<void**>(&rdma_storage_windows_gpu), sizeof(pcclWindow_t)));
-        HGGC_RUNTIME_CHECK(hggcMemcpy(
-            rdma_storage_windows_gpu, rdma_storage_windows.data(),
-            sizeof(pcclWindow_t), hggcMemcpyHostToDevice));
+            rdma_storage_windows_gpu, rdma_storage_windows.data(), table_bytes, hggcMemcpyHostToDevice));
     }
     rollback.release();
 }

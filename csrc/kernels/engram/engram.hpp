@@ -12,6 +12,7 @@
 
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
+#include <deep_ep/layout/engram/workspace.cuh>
 
 #include "../../runtime/jit.hpp"
 #include "../../utils/hgtx.hpp"
@@ -57,8 +58,9 @@ static void launch_engram_fetch(const pcclDevComm_t& pccl_dev_comm, const pcclWi
         num_entries_per_layer_string += std::to_string(num_entries);
     }
     const auto func_name = fmt::format(
-        "engram_fetch_impl<{}, {}, {}, {}, deep_ep::layout::EngramLayout<{}, {}, {}, {}, {}>, {}, {}, {}, {}, {}, {}>",
+        "engram_fetch_impl<{}, {}, {}, {}, {}, deep_ep::layout::EngramLayout<{}, {}, {}, {}, {}>, {}, {}, {}, {}, {}, {}>",
         num_sms, num_qps, num_sf_warps_per_sm, num_issue_warps_per_sm,
+        layout::get_engram_tokens_per_tile(num_tokens),
         num_rdma_peers * num_ranks_per_rdma_peer, num_sf_shards,
         hidden_bytes, num_entries_per_token,
         num_entries_per_layer_string,

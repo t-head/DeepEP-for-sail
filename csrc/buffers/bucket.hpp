@@ -109,7 +109,7 @@ public:
                 std::min(num_requested_qps,
                          std::max(1, kNumMaxQPs / num_rdma_ranks / num_rdma_contexts));
             contexts.emplace_back(std::make_shared<comm::Context>(
-                pccl_comms[i], num_ranks[i], rank_indices[i],
+                pccl_comms[i], symmetric::shared_comm_t{}, num_ranks[i], rank_indices[i],
                 num_workspace_bytes, num_storage_bytes, 0, true,
                 true, sl_idx, num_allocated_qps,
                 0, 0, num_gpu_timeout_secs, num_nvl_ranks > 1,

@@ -16,8 +16,10 @@ struct alignas(kNumRDMAAlignmentBytes) EPSignals {
     int64_t scaleup_rank_expert_count[2][kNumMaxRanks + kNumMaxExperts];
     int scaleup_atomic_sender_count[kNumMaxRanks];
     int scaleout_rank_expert_count[2][kNumMaxRanks + kNumMaxExperts];
-    int64_t scaleout_channel_signaled_tail[kNumMaxChannels][kNumMaxRanks];
-    int channel_scaleup_tail[kNumMaxChannels][kNumMaxRanks];
+    // Reserve maximum capacity; pack active channels using the actual scale-out rank
+    // count so per-channel progress signals stay in adjacent cache lines.
+    int64_t scaleout_channel_signaled_tail[kNumMaxChannels * kNumMaxRanks];
+    int channel_scaleup_tail[kNumMaxChannels * kNumMaxRanks];
     int64_t lb_chunk_idx_counter;
 };
 EP_STATIC_ASSERT(sizeof(EPSignals) <= kNumMaxSignalBytes, "Too many signals");
@@ -98,12 +100,14 @@ struct EPWorkspaceLayout {
 
     __forceinline__ __device__ __host__ int64_t* get_scaleout_channel_signaled_tail_ptr(
         const int& channel_idx, const int& scaleout_rank_idx) const {
-        return &signals.scaleout_channel_signaled_tail[channel_idx][scaleout_rank_idx];
+        return signals.scaleout_channel_signaled_tail +
+               static_cast<int64_t>(channel_idx) * num_scaleout_ranks + scaleout_rank_idx;
     }
 
     __forceinline__ __device__ __host__ int* get_channel_scaleup_tail_ptr(
         const int& channel_idx, const int& scaleup_rank_idx) const {
-        return &signals.channel_scaleup_tail[channel_idx][scaleup_rank_idx];
+        return signals.channel_scaleup_tail +
+               static_cast<int64_t>(channel_idx) * num_scaleup_ranks + scaleup_rank_idx;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_lb_chunk_idx_counter_ptr() const {

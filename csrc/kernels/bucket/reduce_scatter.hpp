@@ -35,57 +35,29 @@ static void launch_reduce_scatter(
     EP_HOST_ASSERT((comm_precision != "bf16" or (num_rdma_ranks > 1 and num_nvl_ranks == 1)) and
                    "BF16 communication is only supported for RDMA-only reduce-scatter");
 
-    // PPU has no multimem; BF16 uses software stochastic rounding
-    // and regular GIN.
-    if (not backend::kHasNativeMultimem) {
-        const auto kernel = runtime::get()->compile("bucket_reduce_scatter", fmt::format(R"(
-#include <deep_ep/impls/bucket/ppu_collective.cuh>
-static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_ep::bucket::ppu_reduce_scatter_impl<{}, {}, {}, {}, {}, {}, {}>);
-}}
-)", num_rdma_ranks, num_nvl_ranks, num_sms, num_qps, num_timeout_cycles, context_idx, comm_precision == "bf16"));
-        const auto options = runtime::LaunchOptions {
-            .stream = stream.stream(),
-            .grid_dim = dim3(num_sms, 1, 1), .block_dim = dim3(128, 1, 1), .cooperative = true,
-        };
-        const profiler::hgtx_range range([&] {
-            return fmt::format("[deepep]w:{} rr:{} nr:{} bk:{} cx:{} q:{} tc:{} bf:{}",
-                               num_rdma_ranks * num_nvl_ranks, num_rdma_ranks, num_nvl_ranks,
-                               num_buckets, context_idx, num_qps, num_timeout_cycles, comm_precision == "bf16");
-        }, options);
-        runtime::get()->launch(kernel, options,
-            pccl_dev_comm, window, workspace, buffer, scale, num_buckets, buckets);
-        return;
-    }
-
     if (num_rdma_ranks > 1 and num_nvl_ranks > 1) {
         // Hybrid RDMA and NVLink
         EP_HOST_ASSERT(num_sms > 1 and "Hybrid reduce-scatter requires at least 2 SMs");
 
-        constexpr int kNumMultimemWarps = 8;
-        constexpr int kNumMultimemWarpsPerGroup = 4;
+        constexpr int kNumLocalWarps = 8;
+        constexpr int kNumLocalWarpsPerGroup = 4;
         constexpr int kNumIssueWarps = 2;
         constexpr int kNumReduceWarps = 2;
-        constexpr int kNumSmemBytesPerReduceWarp = 64 * 1024;
-        constexpr int kNumThreads = (kNumMultimemWarps + kNumIssueWarps + kNumReduceWarps) * 32;
-        constexpr int kNumSmemBytes = kNumReduceWarps * kNumSmemBytesPerReduceWarp;
-        EP_HOST_ASSERT(kNumSmemBytes + kNumReduceWarps * sizeof(uint64_t) <= runtime::get()->device.get_num_smem_bytes() and
-                       "Hybrid reduce-scatter TMA buffers exceed the shared-memory limit");
+        constexpr int kNumThreads = (kNumLocalWarps + kNumIssueWarps + kNumReduceWarps) * 32;
 
         // Compile
         const auto kernel = runtime::get()->compile("bucket_reduce_scatter", fmt::format(R"(
 #include <deep_ep/impls/bucket/reduce_scatter/hybrid.cuh>
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_ep::bucket::hybrid_reduce_scatter<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_ep::bucket::hybrid_reduce_scatter<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )",                         num_rdma_ranks, num_nvl_ranks,
                             num_sms,
-                            kNumMultimemWarps,
-                            kNumMultimemWarpsPerGroup,
+                            kNumLocalWarps,
+                            kNumLocalWarpsPerGroup,
                             kNumIssueWarps,
                             kNumReduceWarps,
-                            kNumSmemBytesPerReduceWarp,
                             num_qps,
                             num_timeout_cycles, scale != 1.0f,
                             context_idx));
@@ -93,13 +65,12 @@ static void __instantiate_kernel() {{
         runtime::get()->launch(
             kernel, {
                 .stream = stream,
-                .num_smem_bytes = kNumSmemBytes,
                 .grid_dim = dim3(num_sms, 1, 1),
                 .block_dim = dim3(kNumThreads, 1, 1),
                 .cooperative = true,
             },
             pccl_dev_comm, window,
-            workspace, buffer, buffer_multimem,
+            workspace, buffer,
             scale, num_buckets,
             buckets
         );
@@ -169,11 +140,11 @@ static void __instantiate_kernel() {{
         );
     } else {
         // NVLink only
-        constexpr int kNumThreads = 1024;
+        constexpr int kNumThreads = 512;
 
         // Compile
         const auto kernel = runtime::get()->compile("bucket_reduce_scatter", fmt::format(R"(
-#include <deep_ep/impls/bucket/reduce_scatter/nvlink.cuh>
+#include <deep_ep/impls/bucket/reduce_scatter/inclink.cuh>
 
 static void __instantiate_kernel() {{
     auto ptr = reinterpret_cast<void*>(&deep_ep::bucket::nvlink_reduce_scatter<{}, {}, {}, {}, {}, {}>);
@@ -189,7 +160,7 @@ static void __instantiate_kernel() {{
                 .cooperative = true,
             },
             pccl_dev_comm, window,
-            workspace, buffer, buffer_multimem,
+            workspace, buffer,
             scale, num_buckets,
             buckets
         );

@@ -3,6 +3,7 @@
 #include <deep_ep/comm/barrier.cuh>
 #include <deep_ep/common/math.cuh>
 #include <deep_ep/common/ptx.cuh>
+#include <deep_ep/common/stochastic_bf16.cuh>
 #include <deep_ep/common/utils.cuh>
 #include <deep_ep/layout/bucket/workspace.cuh>
 
@@ -38,16 +39,6 @@ rdma_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window
                      "Issue chunk batch size must be between 1 and 32");
     EP_STATIC_ASSERT(kNumReduceChunksPerBatch > 0 and kNumReduceChunksPerBatch <= 32,
                      "Reduce chunk batch size must be between 1 and 32");
-
-    // Registers
-    constexpr int kNumIssueRegisters = 112;
-    constexpr int kNumReduceRegisters = 144;
-    constexpr int kNumInitialRegisters = (65536 / kNumThreads / 8) * 8;
-    EP_STATIC_ASSERT(kNumIssueWarps % 4 == 0 and kNumReduceWarps % 4 == 0,
-                     "Register roles must align to warp groups");
-    EP_STATIC_ASSERT(kNumIssueWarps * kNumIssueRegisters + kNumReduceWarps * kNumReduceRegisters <=
-                     kNumWarps * kNumInitialRegisters,
-                     "Too many registers");
 
     // Indices
     const auto sm_idx = static_cast<int>(blockIdx.x);
@@ -91,9 +82,8 @@ rdma_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window
         gin, barrier_signals, rank_idx, 0, sm_idx, thread_idx);
 
     // Different warp roles
+    // NOTES: PPU has no warp-group register reallocation, every role keeps the launch-bound budget
     if (warp_idx < kNumIssueWarps) {
-        ptx::warpgroup_reg_realloc<kNumIssueRegisters, kNumThreads>();
-
         // Issuing by a *result* view, using multiple lanes to issue at the same time
         auto iterator = layout::ChunkIterator<kNumBytesPerChunk, kNumGlobalIssueWarps>(num_buckets, buckets, sm_idx * kNumIssueWarps + warp_idx);
         while (iterator.next()) {
@@ -118,18 +108,12 @@ rdma_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window
                     gin.put<pcclTeamTagRail>(
                         chunks.get_chunk_ptr(rank_idx, slot_idx),
                         src_ptr, iterator.num_chunk_bytes, dst_rank_idx, 0,
-                        pcclGin_StrongVASignalAdd {
-                            .signalWindow = window,
-                            .signalOffset = gin.get_sym_offset(tail_ptr),
-                            .value = 1
-                        });
+                        pcclGin_VASignalAdd(window, gin.get_sym_offset(tail_ptr), 1));
                 }
                 __syncwarp();
             }
         }
     } else {
-        ptx::warpgroup_reg_realloc<kNumReduceRegisters, kNumThreads>();
-
         auto iterator = layout::ChunkIterator<kNumBytesPerChunk, kNumGlobalReduceWarps>(num_buckets, buckets, sm_idx * kNumReduceWarps + warp_idx - kNumIssueWarps);
         while (iterator.next()) {
             const auto slot_idx = iterator.chunk_idx % kNumSlotsPerRank;
@@ -281,17 +265,6 @@ rdma_reduce_scatter_bf16(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t w
     // This also guarantees that each group's final chunk needs no returned credits.
     EP_STATIC_ASSERT(kNumGlobalReduceGroups < kNumSlotsPerRank, "Pipelined reduce credits require more slots than global reduce groups");
 
-    // Registers
-    constexpr int kNumCastRegisters = 80;
-    constexpr int kNumIssueRegisters = 80;
-    constexpr int kNumReduceRegisters = 120;
-    constexpr int kNumInitialRegisters = (65536 / kNumThreads / 8) * 8;
-    EP_STATIC_ASSERT(kNumCastWarps % 4 == 0 and kNumIssueWarps % 4 == 0 and kNumReduceWarps % 4 == 0,
-                     "Register roles must align to warp groups");
-    EP_STATIC_ASSERT(kNumCastWarps * kNumCastRegisters + kNumIssueWarps * kNumIssueRegisters +
-                     kNumReduceWarps * kNumReduceRegisters <= kNumWarps * kNumInitialRegisters,
-                     "Too many registers");
-
     // Barriers
     constexpr int kCastBarrierBaseIdx = 1;
     constexpr int kReduceBarrierBaseIdx = kCastBarrierBaseIdx + kNumCastGroups;
@@ -346,8 +319,6 @@ rdma_reduce_scatter_bf16(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t w
 
     // Different warp roles
     if (warp_idx < kNumCastWarps) {
-        ptx::warpgroup_reg_realloc<kNumCastRegisters, kNumThreads>();
-
         // A group owns a chunk offset; its cast warps keep disjoint destination batches.
         const int cast_group_idx = warp_idx / kNumCastWarpsPerGroup;
         const int cast_warp_idx_in_group = warp_idx % kNumCastWarpsPerGroup;
@@ -412,11 +383,9 @@ rdma_reduce_scatter_bf16(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t w
                                 h2 ^= h2 >> 11;
 
                                 // Use separate rounding bits for the two FP32 pairs.
-                                const auto xy = ptx::cvt_rs_bf16x2(make_float2(value.x, value.y), h1);
-                                const auto zw = ptx::cvt_rs_bf16x2(make_float2(value.z, value.w), h2);
                                 auto& packed = reinterpret_cast<uint2*>(&packed_values[k])[half_idx];
-                                packed.x = reinterpret_cast<const uint32_t&>(xy);
-                                packed.y = reinterpret_cast<const uint32_t&>(zw);
+                                packed.x = math::stochastic_bf16x2_bits(bits.x, bits.y, h1);
+                                packed.y = math::stochastic_bf16x2_bits(bits.z, bits.w, h2);
                             }
                         }
 
@@ -440,8 +409,6 @@ rdma_reduce_scatter_bf16(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t w
             }
         }
     } else if (warp_idx < kNumCastWarps + kNumIssueWarps) {
-        ptx::warpgroup_reg_realloc<kNumIssueRegisters, kNumThreads>();
-
         const int issue_warp_idx = warp_idx - kNumCastWarps;
         if (issue_warp_idx < kNumCastGroups) {
             // One send issue warp services all destination batches from its cast group.
@@ -476,11 +443,7 @@ rdma_reduce_scatter_bf16(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t w
                         gin.put<pcclTeamTagRail>(
                             chunks.get_chunk_ptr(rank_idx, slot_idx),
                             src_ptr, num_comm_chunk_bytes, dst_rank_idx, 0,
-                            pcclGin_StrongVASignalAdd {
-                                .signalWindow = window,
-                                .signalOffset = gin.get_sym_offset(tail_ptr),
-                                .value = 1
-                            });
+                            pcclGin_VASignalAdd(window, gin.get_sym_offset(tail_ptr), 1));
                     }
                     __syncwarp();
                 }
@@ -527,8 +490,6 @@ rdma_reduce_scatter_bf16(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t w
             // The last owned chunk cannot reuse its slot, so no final credit or group barrier is needed.
         }
     } else {
-        ptx::warpgroup_reg_realloc<kNumReduceRegisters, kNumThreads>();
-
         const int reduce_warp_idx = warp_idx - kNumCastWarps - kNumIssueWarps;
         const int reduce_warp_idx_in_group = reduce_warp_idx % kNumReduceWarpsPerGroup;
         const int reduce_warpgroup_idx = reduce_warp_idx / kNumReduceWarpsPerGroup;

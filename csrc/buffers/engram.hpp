@@ -42,7 +42,7 @@ public:
     std::shared_ptr<comm::Context> context;
 
     EngramBuffer(const int& rank_idx, const int& num_ranks,
-                 const int64_t& pccl_comm,
+                 const int64_t& pccl_comm, const symmetric::shared_comm_t& shared_comm,
                  const int64_t& num_gpu_buffer_bytes, const int64_t& num_rdma_storage_bytes,
                  const bool& use_cpu_rdma_storage,
                  const bool& allow_hybrid_mode,
@@ -58,7 +58,7 @@ public:
             sizeof(layout::EngramWorkspace),
             kNumAllocationAlignmentBytes);
         context = std::make_shared<comm::Context>(
-            pccl_comm, num_ranks, rank_idx,
+            pccl_comm, shared_comm, num_ranks, rank_idx,
             num_workspace_bytes, num_gpu_buffer_bytes, num_rdma_storage_bytes, use_cpu_rdma_storage,
             allow_hybrid_mode, sl_idx, num_allocated_qps, qp_depth,
             0, num_gpu_timeout_secs);
@@ -219,8 +219,9 @@ public:
                                               context->num_gpu_buffer_bytes - num_sf_shard_bytes);
         }
 
-        EP_HOST_ASSERT(context->gin_min_stride == 1 and context->rdma_storage_windows.size() == 1);
-        const auto num_rdma_peers = context->num_ranks;
+        EP_HOST_ASSERT(context->gin_min_stride > 0 and context->num_ranks % context->gin_min_stride == 0);
+        EP_HOST_ASSERT(context->rdma_storage_windows.size() == context->gin_min_stride);
+        const auto num_rdma_peers = context->num_ranks / context->gin_min_stride;
         EP_HOST_ASSERT(num_rdma_peers * num_qps <= layout::EngramWorkspace::kNumMaxPeerContexts);
         const auto num_active_gin_contexts =
             layout::get_engram_active_gin_contexts(num_qps, num_tokens);
@@ -304,9 +305,7 @@ public:
         const auto entries_per_layer = math::checked_mul(num_max_tokens, num_entries_per_token);
         EP_HOST_ASSERT(entries_per_layer <= std::numeric_limits<int>::max());
 
-        // Each world rank is an independent GIN peer for DEFAULT storage;
-        // peers are not merged by LSA size.
-        const int num_rdma_peers = pcclTeamWorld(reinterpret_cast<pcclComm_t>(pccl_comm)).nRanks;
+        const auto [gin_min_stride, num_rdma_peers] = comm::get_gin_min_stride(pccl_comm);
 
         EP_HOST_ASSERT(num_rdma_peers > 0);
         const auto requested_qps = std::max(std::ceil(
@@ -330,25 +329,20 @@ public:
         return {num_qps, qp_depth, false};
     }
 
-#if 0
-    // FD export entry retained for a future GIN_ONLY path; the DEFAULT workaround
-    // does not register this API.
     static symmetric::shared_handle_t create_shared_handle(const int64_t& num_rdma_storage_bytes,
                                                            const bool& use_cpu_rdma_storage) {
         return symmetric::HybridElasticSymmetricMemory::create_shared_handle(num_rdma_storage_bytes, use_cpu_rdma_storage);
     }
-#endif
 };
 
 static void register_apis(pybind11::module_& m) {
     pybind11::class_<EngramBuffer, BufferBase>(m, "EngramBuffer")
-        // .def(pybind11::init<int, int, int64_t, symmetric::shared_comm_t, int64_t, int64_t, bool, bool, std::optional<int>, int, int, int, bool>())
-        .def(pybind11::init<int, int, int64_t, int64_t, int64_t, bool, bool, std::optional<int>, int, int, int, bool>())
+        .def(pybind11::init<int, int, int64_t, symmetric::shared_comm_t, int64_t, int64_t, bool, bool, std::optional<int>, int, int, int, bool>())
         .def_readonly("context", &EngramBuffer::context)
         .def("set_config", &EngramBuffer::set_config)
         .def("write", &EngramBuffer::write)
         .def("fetch", &EngramBuffer::fetch)
-        // .def_static("create_shared_handle", &EngramBuffer::create_shared_handle)
+        .def_static("create_shared_handle", &EngramBuffer::create_shared_handle)
         .def_static("calculate_storage_size", &EngramBuffer::calculate_storage_size)
         .def_static("get_theoretical_config", &EngramBuffer::get_theoretical_config);
 }
