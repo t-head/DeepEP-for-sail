@@ -8,6 +8,11 @@
 
 namespace deep_ep::layout {
 
+struct alignas(kNumRDMAAlignmentBytes) LsaBlockBarrierSlot {
+    uint64_t counter;
+    int signals[2];
+};
+
 struct alignas(kNumRDMAAlignmentBytes) BarrierSignals {
     unsigned long long nvl_barrier_counter;
     int nvl_barrier_signals[2];

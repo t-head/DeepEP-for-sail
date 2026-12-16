@@ -64,14 +64,18 @@ std::tuple<int, int> get_logical_domain_size(const int64_t& pccl_comm, const boo
             allow_hybrid_mode ? num_nvl_ranks : num_rdma_ranks * num_nvl_ranks};
 }
 
+static int resolve_gin_min_stride(const pcclComm_t comm, const pcclCommProperties& props) {
+    // PCCL reports `props.ginType != NONE` iff FULL cross-NIC GIN is available;
+    // otherwise RAIL-only GIN connects at LSA-team stride.
+    return props.ginType != PCCL_GIN_TYPE_NONE ? 1 : pcclTeamLsa(comm).nRanks;
+}
+
 std::tuple<int, int> get_gin_min_stride(const int64_t& pccl_comm) {
     const auto comm = reinterpret_cast<pcclComm_t>(pccl_comm);
     const int num_ranks = pcclTeamWorld(comm).nRanks;
     pcclCommProperties props = PCCL_COMM_PROPERTIES_INITIALIZER;
     PCCL_CHECK(pcclCommQueryProperties(comm, &props));
-    EP_HOST_ASSERT(props.devCommRuntimeVersionSize == sizeof(pcclDevComm_t) and
-                   "PCCL device API headers/runtime mismatch");
-    const int stride = props.ginMinStride;
+    const int stride = resolve_gin_min_stride(comm, props);
     EP_HOST_ASSERT(stride > 0 and num_ranks % stride == 0);
     return {stride, num_ranks / stride};
 }
@@ -122,9 +126,6 @@ Context::Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& share
     // Query props
     pcclCommProperties props = PCCL_COMM_PROPERTIES_INITIALIZER;
     PCCL_CHECK(pcclCommQueryProperties(comm, &props));
-    // 包版本可能相同；新 headers 配旧运行库时，新增属性仍为零，必须提前拒绝。
-    EP_HOST_ASSERT(props.devCommRuntimeVersionSize == sizeof(pcclDevComm_t) and
-                   "PCCL device API headers/runtime mismatch; load the PCCL library used to build DeepEP");
     const bool use_railed_gin = allow_hybrid_mode;
     // PPU has no multimem; when requested, bucket uses explicit
     // peer reduction/broadcast.
@@ -136,14 +137,15 @@ Context::Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& share
     pcclDevCommRequirements_t reqs = PCCL_DEV_COMM_REQUIREMENTS_INITIALIZER;
     reqs.lsaMultimem = use_native_multimem;
     if ((num_ranks > 1 or with_storage) and get_env("EP_DISABLE_GIN", 0) == 0) {
+        const auto effective_gin_type = use_railed_gin ? props.railedGinType : props.ginType;
         EP_HOST_ASSERT(
-            (use_railed_gin ? props.railedGinType : props.ginType) != PCCL_GIN_TYPE_NONE and
+            effective_gin_type != PCCL_GIN_TYPE_NONE and
             "PCCL GIN is unavailable. This is usually due to a network configuration issue, "
             "such as `allow_hybrid_mode=0` (disable direct RDMA kernels) in multi-plane network.");
-        EP_HOST_ASSERT(props.ginSupport[PCCL_GIN_TYPE_GDAKI] and "DeepEP requires the PCCL GDAKI backend");
-        gin_min_stride = props.ginMinStride;
+        EP_HOST_ASSERT(effective_gin_type == PCCL_GIN_TYPE_GDAKI and
+                       "DeepEP requires the PCCL GDAKI backend");
+        gin_min_stride = resolve_gin_min_stride(comm, props);
         EP_HOST_ASSERT(gin_min_stride > 0 and num_ranks % gin_min_stride == 0);
-        reqs.ginType = PCCL_GIN_TYPE_GDAKI;
         reqs.ginContextCount = num_allocated_qps;
         reqs.ginExclusiveContexts = true;
         reqs.ginQueueDepth = qp_depth > 0 ? qp_depth : kDefaultQPDepth;
@@ -151,8 +153,8 @@ Context::Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& share
         // Customized RDMA barrier needs extra signals
         reqs.ginSignalCount = num_ranks + 2 * 2;
         if (allow_hybrid_mode and with_storage) {
-            reqs.ginCustomStride = gin_min_stride;
-            reqs.ginConnectionType = PCCL_GIN_CONNECTION_CUSTOM_STRIDE;
+            reqs.ginConnectionType = props.ginType != PCCL_GIN_TYPE_NONE
+                ? PCCL_GIN_CONNECTION_FULL : PCCL_GIN_CONNECTION_RAIL;
         } else {
             reqs.ginConnectionType = use_railed_gin ? PCCL_GIN_CONNECTION_RAIL : PCCL_GIN_CONNECTION_FULL;
         }
@@ -165,8 +167,6 @@ Context::Context(const int64_t& pccl_comm, const symmetric::shared_comm_t& share
         if (std::getenv("EP_OVERRIDE_RDMA_SL") != nullptr)
             reqs.ginTrafficClass = get_env<int>("EP_OVERRIDE_RDMA_SL");
     }
-    // PCCL device-comm 仍按值传递；通过属性检查保证布局匹配。
-    reqs.useRuntimeVersion = true;
     EP_HOST_ASSERT(PCCL_VERSION_CODE == pccl_runtime_version and
                    "PCCL compile-time and runtime versions must match; rebuild DeepEP for the loaded PCCL");
     PCCL_CHECK(pcclDevCommCreate(comm, &reqs, &dev_comm));

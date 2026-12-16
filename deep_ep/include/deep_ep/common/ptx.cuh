@@ -228,6 +228,22 @@ __forceinline__ __device__ void bulk_store_local_cg(void* ptr, uint4& val) {
     __ppu_global_store_bulk_volatile_b32x4(ptr, val);
 }
 
+// Non-volatile 512B L1-bypassing (`.kp2`) bulk stores for LSA collectives;
+// visibility is enforced by subsequent store-drain + release barrier.
+// Remote store uses rtmd=1 matching `bulk_load_remote` for optimal ICN routing.
+__forceinline__ __device__ void bulk_store_remote(void* ptr, uint4& val) {
+    __ppu_remote_store_bulk_b32x4(ptr, val, 1);
+}
+
+__forceinline__ __device__ void bulk_store_local(void* ptr, uint4& val) {
+    __ppu_global_stcg_bulk_b32x4(ptr, val);
+}
+
+// Drain this warp's pending `.kp2` vector stores (`s.wait vstcnt(0)`) before CTA sync + release barrier.
+__forceinline__ __device__ void wait_vector_stores() {
+    __ppu_wait_vstcnt(0);
+}
+
 // Store one shared-memory payload into a full 512B global slot. The caller must
 // provide 512 writable bytes at every destination; bytes beyond the payload are
 // zero-filled in registers, without reading past the payload into the mbarrier.
@@ -778,6 +794,10 @@ __forceinline__ __device__ void st_release_sys(void* ptr, dtype_t value) {
 }
 
 /// General fences
+__device__ __forceinline__ void fence_acquire_sys() {
+    asm volatile("ppu.fence.acquire.sys;" ::: "memory");
+}
+
 __device__ __forceinline__ void fence_acq_rel_sys() {
     asm volatile("ppu.fence.acq_rel.sys;" ::: "memory");
 }

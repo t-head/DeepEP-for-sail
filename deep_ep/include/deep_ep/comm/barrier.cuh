@@ -250,4 +250,88 @@ __forceinline__ __device__ void gpu_barrier(const PCCLGin& gin,
         cooperative_groups::this_grid().sync();
 }
 
+// Per-CTA 2-phase LSA barrier: CTA `sm_idx` synchronizes directly with CTA `sm_idx` on all
+// LSA peers without cooperative grid launch or `this_grid().sync()`.
+// Uses O(1) memory per SM independent of rank count (scales cleanly from 2 to 64+ LSA ranks).
+// When `kWaitWrites` is true, every warp drains its `.kp2` store queue (`wait_vector_stores`),
+// `__syncthreads()` orders all warps in the CTA, and the signaling warp's `red_add_rel_sys`
+// emits the system release fence before publishing arrival to peers.
+template <int kNumRanks, int kNumThreads, int64_t kNumTimeoutCycles, bool kWaitWrites>
+__device__ __forceinline__ void lsa_block_barrier(
+    const PCCLGin& gin,
+    layout::LsaBlockBarrierSlot& slot,
+    const int& rank_idx, const int& sm_idx, const int& thread_idx) {
+    if constexpr (kWaitWrites) {
+        ptx::wait_vector_stores();
+        __syncthreads();
+    }
+
+    if constexpr (kNumRanks <= 32) {
+        if (thread_idx < 32) {
+            uint64_t counter = 0;
+            if (thread_idx == 0)
+                counter = ptx::ld_volatile<uint64_t>(&slot.counter);
+            const int status = __shfl_sync(0xffffffff, static_cast<int>(counter & 3), 0);
+            const int phase = status & 1;
+            const int sign = status >> 1;
+            int* const signal_ptr = slot.signals + phase;
+
+            if (thread_idx < kNumRanks) {
+                int* const dst_ptr = gin.get_sym_ptr<pcclTeamTagLsa>(signal_ptr, thread_idx);
+                ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
+            }
+            __syncwarp();
+
+            if (thread_idx == 0) {
+                ptx::st_relaxed_sys(&slot.counter, counter + 1);
+                const int target = sign ? 0 : kNumRanks;
+                timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
+                    const int signal = ptx::ld_acquire_sys<int>(signal_ptr);
+                    if (signal == target)
+                        return true;
+                    if (is_last_check) {
+                        printf("DeepEP LSA block barrier timeout: rank=%d sm=%d signal=%d target=%d phase=%d\n",
+                               rank_idx, sm_idx, signal, target, phase);
+                    }
+                    return false;
+                });
+            }
+        }
+        __syncthreads();
+    } else {
+        __shared__ uint64_t s_counter;
+        if (thread_idx == 0)
+            s_counter = ptx::ld_volatile<uint64_t>(&slot.counter);
+        __syncthreads();
+
+        const uint64_t counter = s_counter;
+        const int status = static_cast<int>(counter & 3);
+        const int phase = status & 1;
+        const int sign = status >> 1;
+        int* const signal_ptr = slot.signals + phase;
+
+        for (int i = thread_idx; i < kNumRanks; i += kNumThreads) {
+            int* const dst_ptr = gin.get_sym_ptr<pcclTeamTagLsa>(signal_ptr, i);
+            ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
+        }
+        __syncthreads();
+
+        if (thread_idx == 0) {
+            ptx::st_relaxed_sys(&slot.counter, counter + 1);
+            const int target = sign ? 0 : kNumRanks;
+            timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
+                const int signal = ptx::ld_acquire_sys<int>(signal_ptr);
+                if (signal == target)
+                    return true;
+                if (is_last_check) {
+                    printf("DeepEP LSA block barrier timeout: rank=%d sm=%d signal=%d target=%d phase=%d\n",
+                           rank_idx, sm_idx, signal, target, phase);
+                }
+                return false;
+            });
+        }
+        __syncthreads();
+    }
+}
+
 }  // namespace deep_ep::comm

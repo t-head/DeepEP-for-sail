@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 #include <deep_ep/common/compiled.cuh>
@@ -24,17 +27,52 @@ struct LaunchOptions {
 };
 
 class Runtime {
+    mutable std::mutex compile_cache_mutex;
+    mutable uint64_t compile_cache_gen = 0;
+    mutable std::unordered_map<std::string, std::shared_ptr<jit::KernelRuntime>> compile_cache;
+
 public:
     jit::DeviceRuntime& device;
 
     Runtime(): device(*jit::device_runtime.operator->()) {}
 
     std::shared_ptr<jit::KernelRuntime> compile(const std::string& name, const std::string& code) const {
+        // Fast in-process lookup by `(name, code)` so steady-state launches skip regex include scanning
+        // and digest hashing; invalidates automatically if `kernel_runtime_cache->clear()` is called.
+        std::string cache_key;
+        cache_key.reserve(name.size() + 1 + code.size());
+        cache_key.append(name);
+        cache_key.push_back('\0');
+        cache_key.append(code);
+
+        const auto gen = jit::kernel_runtime_cache->generation();
+        {
+            std::lock_guard<std::mutex> lock(compile_cache_mutex);
+            if (compile_cache_gen != gen) {
+                compile_cache.clear();
+                compile_cache_gen = gen;
+            } else if (const auto it = compile_cache.find(cache_key); it != compile_cache.end()) {
+                return it->second;
+            }
+        }
+
         // Hash the actual entry header so different communication paths of the same
         // op do not reuse a wrong include hash.
         const auto hashed_code = fmt::format("// Includes' hash value: {}\n{}",
                                              jit::include_parser->get_hash_value(code), code);
-        return jit::compiler->build(name, hashed_code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
+        auto runtime = jit::compiler->build(name, hashed_code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
+        if (runtime != nullptr) {
+            std::lock_guard<std::mutex> lock(compile_cache_mutex);
+            const auto current_gen = jit::kernel_runtime_cache->generation();
+            if (current_gen == gen) {
+                if (compile_cache_gen != current_gen) {
+                    compile_cache.clear();
+                    compile_cache_gen = current_gen;
+                }
+                compile_cache.emplace(std::move(cache_key), runtime);
+            }
+        }
+        return runtime;
     }
 
     template <typename... Args>

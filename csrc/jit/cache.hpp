@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -12,13 +14,19 @@ namespace deep_ep::jit {
 class KernelRuntimeCache {
     std::mutex mutex;
     std::unordered_map<std::string, std::shared_ptr<KernelRuntime>> cache;
+    std::atomic<uint64_t> cache_generation{0};
 
 public:
     KernelRuntimeCache() = default;
 
+    uint64_t generation() const {
+        return cache_generation.load(std::memory_order_acquire);
+    }
+
     void clear() {
         std::lock_guard<std::mutex> lock(mutex);
         cache.clear();
+        cache_generation.fetch_add(1, std::memory_order_release);
     }
 
     std::shared_ptr<KernelRuntime> get(const std::filesystem::path& dir_path, bool init_sailshmem = false,

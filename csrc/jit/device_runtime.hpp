@@ -46,6 +46,10 @@ public:
         return get_prop()->multiProcessorCount;
     }
 
+    int get_max_threads_per_block() {
+        return get_prop()->maxThreadsPerBlock;
+    }
+
     int64_t get_l2_cache_bytes() {
         const auto bytes = static_cast<int64_t>(get_prop()->l2CacheSize);
         return bytes > 0 ? bytes : int64_t(32) * 1024 * 1024;
