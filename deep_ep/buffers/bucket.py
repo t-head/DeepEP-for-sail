@@ -243,15 +243,24 @@ class BucketBuffer(BufferBase):
         context_idx = self.get_context_idx(group)
         context = self.contexts[context_idx]
         num_rdma_ranks, num_nvl_ranks = context.get_physical_domain_size()
+        max_sms = torch.cuda.get_device_properties(self.storage.device).multi_processor_count
+
+        if op in ('reduce_scatter', 'all_reduce') and num_rdma_ranks == 1 and num_nvl_ranks > 1:
+            # Pure LSA (ICN)
+            dst_gbs = get_nvlink_gbs() / num_nvl_ranks
+            num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
+            num_rings = self.runtime.get_lsa_num_rings(context_idx)
+            if num_rings > 1:
+                # Align SM count to a multiple of the mesh's edge-disjoint ring count while
+                # staying within one coherent half of the device (up to 4 CTAs per ring).
+                ctas_per_ring = max(1, min(4, (max_sms // 2) // num_rings))
+                min_sms = num_rings * ctas_per_ring
+                return min(max_sms, max(min_sms, align(math.ceil(num_sms), num_rings)))
+            # 12 SMs saturate 1-2 node switch LSA (25% leaner than PCCL's 16); >16 ranks use 16.
+            min_sms = 12 if num_nvl_ranks <= 16 else 16
+            return min(max_sms, align(max(min_sms, math.ceil(num_sms)), 2))
 
         if op == 'reduce_scatter':
-            # NVLink
-            if num_rdma_ranks == 1 and num_nvl_ranks > 1:
-                dst_gbs = get_nvlink_gbs() / num_nvl_ranks
-                num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
-                # Per-peer register reduction needs more parallel warps; eight M890P ranks saturate near 16 SMs.
-                return align(max(16, math.ceil(num_sms)), 2)
-
             # Hybrid
             if num_nvl_ranks > 1 and num_rdma_ranks > 1:
                 dst_gbs = min(get_nvlink_gbs() / num_nvl_ranks,
@@ -259,14 +268,14 @@ class BucketBuffer(BufferBase):
                 # Scale-up and scale-out reductions consume separate read/write passes.
                 num_sms = max(2 * dst_gbs / get_sm_read_gbs(),
                               2 * dst_gbs / get_sm_write_gbs())
-                return align(max(8, math.ceil(num_sms * 1.2)), 2)
+                return min(max_sms, align(max(8, math.ceil(num_sms * 1.2)), 2))
 
             # RDMA
             if num_nvl_ranks == 1 and num_rdma_ranks > 1:
                 algorithm_gbs = get_rdma_gbs() * num_rdma_ranks / (num_rdma_ranks - 1)
                 num_sms = max(algorithm_gbs / get_sm_read_gbs(),
                               algorithm_gbs / num_rdma_ranks / get_sm_write_gbs())
-                return align(max(6, math.ceil(num_sms)), 2)
+                return min(max_sms, align(max(6, math.ceil(num_sms)), 2))
 
         if op == 'all_reduce':
             # Hybrid
@@ -276,14 +285,7 @@ class BucketBuffer(BufferBase):
                 # Scale-up reduction, scale-out reduction and broadcast each read and write data.
                 num_sms = max(3 * dst_gbs / get_sm_read_gbs(),
                               3 * dst_gbs / get_sm_write_gbs())
-                return align(max(6, math.ceil(num_sms)), 2)
-
-            # NVLink
-            if num_rdma_ranks == 1 and num_nvl_ranks > 1:
-                dst_gbs = get_nvlink_gbs() / num_nvl_ranks
-                num_sms = max(dst_gbs / get_sm_read_gbs(), dst_gbs / get_sm_write_gbs())
-                # Scale-up reduction plus per-peer broadcast; eight M890P ranks saturate near 8 SMs.
-                return align(max(8, math.ceil(num_sms)), 2)
+                return min(max_sms, align(max(8, math.ceil(num_sms)), 2))
 
             # RDMA
             if num_nvl_ranks == 1 and num_rdma_ranks > 1:
@@ -291,7 +293,7 @@ class BucketBuffer(BufferBase):
                 # Local reduction requires one read and one write
                 num_sms = max(rdma_gbs / 2 / get_sm_read_gbs(),
                               rdma_gbs / 2 / get_sm_write_gbs())
-                return align(max(6, math.ceil(num_sms)), 2)
+                return min(max_sms, align(max(6, math.ceil(num_sms)), 2))
 
             raise NotImplementedError
 

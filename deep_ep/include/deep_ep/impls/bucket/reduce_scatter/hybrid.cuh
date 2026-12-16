@@ -15,6 +15,7 @@ template <int kNumRDMARanks, int kNumNVLRanks,
           int kNumLocalWarps, int kNumLocalWarpsPerGroup, int kNumIssueWarps, int kNumReduceWarps,
           int kNumQPs,
           int64_t kNumTimeoutCycles, bool kWithScale, int kContextIdx,
+          int kNumChunkBytes = 32 * 1024,
           int kNumThreads = (kNumLocalWarps + kNumIssueWarps + kNumReduceWarps) * 32,
           int kNumLocalGroups = kNumLocalWarps / kNumLocalWarpsPerGroup,
           int kNumLocalThreadsPerGroup = kNumLocalWarpsPerGroup * 32>
@@ -26,9 +27,10 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
                       const __grid_constant__ comm::BucketList buckets) {
     // Check slots
     // Chunk indices fit in int for every supported workspace size.
-    constexpr int kNumChunkBytes = 32 * 1024;
     constexpr int kNumIssueChunksPerBatch = 2;
-    constexpr int kNumSlotsPerRank = layout::ChunkStorage::kNumBytes / kNumChunkBytes / kNumRDMARanks;
+    constexpr int kNumSlotsPerRank = std::min(
+        layout::ChunkStorage::kNumBytes / kNumChunkBytes / kNumRDMARanks,
+        layout::ReduceScatterSignals::kNumTotalSlots / kNumRDMARanks);
     EP_STATIC_ASSERT(kNumSlotsPerRank > 0, "Insufficient chunk storage for hybrid reduce-scatter");
     EP_STATIC_ASSERT(kNumLocalWarps % kNumLocalWarpsPerGroup == 0,
                      "Local warps must be evenly divided across groups");
@@ -70,13 +72,18 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
     auto& barrier_signals = bucket_signals.barrier;
     auto& signals = bucket_signals.reduce_scatter;
 
-    // Every launch starts a fresh receive-credit ring.
-    for (int i = global_thread_idx; i < kNumRDMARanks * kNumSlotsPerRank; i += kNumSMs * kNumThreads) {
-        const int peer_rank_idx = i / kNumSlotsPerRank;
-        const int slot_idx = i % kNumSlotsPerRank;
-        *signals.get_head_ptr<kNumSlotsPerRank>(peer_rank_idx, slot_idx) = 0;
-        *signals.get_tail_ptr<kNumSlotsPerRank>(peer_rank_idx, slot_idx) = 0;
+    // Every launch starts a fresh receive-credit ring; zero only the slots used by this call.
+    int num_total_chunks = 0;
+    for (int b = 0; b < num_buckets; ++ b)
+        num_total_chunks += static_cast<int>(math::ceil_div<int64_t>(buckets[b].num_bytes, kNumChunkBytes));
+    const int num_used_slots = min(kNumSlotsPerRank, num_total_chunks);
+    for (int i = global_thread_idx; i < kNumRDMARanks * num_used_slots; i += kNumSMs * kNumThreads) {
+        const int peer_rank_idx = i / num_used_slots;
+        const int slot_idx = i % num_used_slots;
+        ptx::st_relaxed_sys(signals.get_head_ptr<kNumSlotsPerRank>(peer_rank_idx, slot_idx), int64_t(0));
+        ptx::st_relaxed_sys(signals.get_tail_ptr<kNumSlotsPerRank>(peer_rank_idx, slot_idx), int64_t(0));
     }
+    __ppu_wait_vstcnt(0);
     comm::gpu_barrier<true, kNumRDMARanks, kNumNVLRanks,
                       kNumSMs, kNumThreads, kNumQPs,
                       kNumTimeoutCycles, comm::kKernelBarrierTag,
@@ -94,7 +101,7 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
         // NOTES: must visit the same chunk sequence as the paired issue warp
         auto iterator = layout::ChunkIterator<kNumChunkBytes, kNumGlobalLocalGroups>(num_buckets, buckets, sm_idx * kNumLocalGroups + local_group_idx);
         while (iterator.next()) {
-            // NVLink domain reduction
+            // LSA domain reduction
             #pragma unroll 1
             for (int peer_begin = 0; peer_begin < kNumRDMARanks; peer_begin += kNumIssueChunksPerBatch) {
                 const int num_batch_peers = min(kNumIssueChunksPerBatch, kNumRDMARanks - peer_begin);
@@ -104,15 +111,16 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
                     const auto dst_rank_idx = dst_rdma_rank_idx * kNumNVLRanks + nvl_rank_idx;
                     const auto src_offset = iterator.bucket.offset + dst_rank_idx * iterator.bucket.num_bytes + iterator.chunk_offset_in_bucket;
                     const auto local_buffer = lsa_buffers[nvl_rank_idx];
-                    lsa_reduce<kNumNVLRanks, kNumLocalWarpsPerGroup, 4, 2, false>(
+                    lsa_reduce<kNumNVLRanks, kNumLocalWarpsPerGroup, 4, 4, false>(
                         lsa_buffers, nvl_rank_idx, local_warp_idx, lane_idx,
                         src_offset, iterator.num_chunk_bytes, scale,
-                        [=](const int64_t& offset, uint4& value) { ptx::bulk_store_local_cg(local_buffer + offset, value); },
-                        [=](const int64_t& offset, const float4& value) { *reinterpret_cast<float4*>(local_buffer + offset) = value; });
+                        [=](const int64_t& offset, uint4& value) { lsa_bulk_store_local(local_buffer + offset, value); },
+                        [=](const int64_t& offset, const float4& value) { __stcg(reinterpret_cast<float4*>(local_buffer + offset), value); });
                 }
 
-                // Hand this batch to the issue warp only after every scale-up write completes.
-                ptx::tma_store_wait();
+                // Hand this batch to the issue warp once all L1-bypassing (.kp2) stores reach L2/system.
+                __ppu_wait_vstcnt(0);
+                __ppu_threadfence_system_uncache();
                 // Notify issue warps
                 ptx::named_barrier_unaligned<kNumLocalThreadsPerGroup + 32>(kLocalBarrierBaseIdx + local_group_idx);
             }
@@ -160,8 +168,8 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
 
                     // Issue RDMA
                     if (lane_idx < num_batch_peers and dst_rdma_rank_idx == rdma_rank_idx) {
-                        // The local chunk is already in place
-                        ptx::red_add_rel_sys(tail_ptr, static_cast<int64_t>(1));
+                        // The local chunk is already in L2; signal local reduce warp without L2 wbinv
+                        ptx::red_add(tail_ptr, static_cast<int64_t>(1));
                     } else if (lane_idx < num_batch_peers) {
                         // Push the reduced chunk and publish its arrival
                         gin.put<pcclTeamTagRail>(
@@ -191,7 +199,7 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
                     const int src_rdma_rank_idx = (rdma_rank_idx - i + kNumRDMARanks) % kNumRDMARanks;
                     const auto tail_ptr = signals.get_tail_ptr<kNumSlotsPerRank>(src_rdma_rank_idx, slot_idx);
                     comm::timeout_while<kNumTimeoutCycles>([=](const bool& last) {
-                        const auto tail = ptx::ld_acquire_sys(tail_ptr);
+                        const auto tail = ptx::ld_volatile<int64_t>(tail_ptr);
                         if (last and tail < tail_target and lane_idx == 0)
                             printf("Hybrid RS timeout r=%d n=%d peer=%d chunk=%d tail=%lld\n",
                                    rdma_rank_idx, nvl_rank_idx, src_rdma_rank_idx,
@@ -201,7 +209,7 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
                     __syncwarp();
                     if (i == 0) {
                         if (lane_idx == 0)
-                            ptx::red_add_rel_sys(head_ptr, static_cast<int64_t>(1));
+                            ptx::red_add(head_ptr, static_cast<int64_t>(1));
                         continue;
                     }
                     const auto recv_ptr = chunks.get_chunk_ptr(src_rdma_rank_idx, slot_idx);
@@ -213,7 +221,7 @@ hybrid_reduce_scatter(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t wind
                     } else {
                         reduce_add_local<false>(dst_ptr, recv_ptr, iterator.num_chunk_bytes, scale, lane_idx);
                     }
-                    ptx::tma_store_wait();
+                    __ppu_wait_vstcnt(0);
                     __syncwarp();
                     if (iterator.chunk_idx < iterator.num_total_chunks - kNumSlotsPerRank and lane_idx == 0)
                         gin.put_value<pcclTeamTagRail>(head_ptr, static_cast<int64_t>(tail_target), src_rdma_rank_idx);

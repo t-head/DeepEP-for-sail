@@ -17,6 +17,7 @@
 
 #include "../../runtime/jit.hpp"
 #include "../../utils/hgtx.hpp"
+#include "../../utils/system.hpp"
 #include "../comm/api.hpp"
 #include "../driver/api.hpp"
 
@@ -24,6 +25,7 @@ namespace deep_ep::bucket {
 
 static void launch_all_gather(
     const comm::Context& context,
+    driver::CopyEngineGroup* copy_engine,
     const int& num_buckets, const comm::BucketList& buckets,
     const std::optional<comm::BucketList>& src_buckets,
     const int& context_idx,
@@ -32,7 +34,7 @@ static void launch_all_gather(
     const at::cuda::CUDAStream& stream) {
     EP_HOST_ASSERT(num_buckets > 0 and num_buckets <= comm::kNumMaxBuckets);
     EP_HOST_ASSERT((context.num_rdma_ranks == 1 or not src_buckets.has_value()) and
-                   "Out-of-buffer inputs are only supported by the pure NVLink path");
+                   "Out-of-buffer inputs are only supported by the pure LSA path");
 
     if (context.num_rdma_ranks > 1 and context.num_nvl_ranks == 1) {
         // Pure RDMA
@@ -67,33 +69,24 @@ static void __instantiate_kernel() {{
             num_buckets, buckets
         );
     } else if (context.num_rdma_ranks == 1) {
-        // Pure NVLink
-        auto& workspace = *static_cast<layout::BucketWorkspace*>(context.workspace);
-        auto& signals = workspace.signals[context_idx].copy_engine;
+        // Pure LSA (ICN)
         EP_HOST_ASSERT(context.num_nvl_ranks <= kNumMaxNVLRanks and
-                       "Number of NVLink ranks exceeds the maximum workspace size");
+                       "Number of LSA ranks exceeds the maximum workspace size");
+        EP_HOST_ASSERT(copy_engine != nullptr and copy_engine->get_peer_buffers().size() == context.num_nvl_ranks - 1);
+        const auto& peer_buffers = copy_engine->get_peer_buffers();
+        driver::CopyBatch copies;
+        int64_t num_shard_bytes = 0;
+        for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx)
+            num_shard_bytes += buckets[bucket_idx].num_bytes;
 
-        // Build copy descriptors
-        std::vector<size_t> sizes;
-        std::vector<void*> dst_ptrs, src_ptrs;
-        std::vector<uint64_t*> write_signals, wait_signals;
-        write_signals.reserve(context.num_nvl_ranks - 1);
-        wait_signals.reserve(context.num_nvl_ranks - 1);
         for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
-            // Wait/write signals are same for prologue and epilogue
-            const auto peer_rank_idx = (context.nvl_rank_idx + rank_offset) % context.num_nvl_ranks;
-            write_signals.push_back(
-                static_cast<uint64_t*>(context.get_sym_ptr(signals.base, peer_rank_idx)) + context.nvl_rank_idx);
-            wait_signals.push_back(signals.base + peer_rank_idx);
-
-            // Create copies
             for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
                 const auto& [offset, num_bytes] = buckets[bucket_idx];
                 const auto shard_offset = offset + context.nvl_rank_idx * num_bytes;
                 const auto src_offset = src_buckets.has_value() ? (*src_buckets)[bucket_idx].offset : shard_offset;
-                dst_ptrs.push_back(context.get_sym_ptr(math::advance_ptr(context.buffer, shard_offset), peer_rank_idx));
-                src_ptrs.push_back(math::advance_ptr(context.buffer, src_offset));
-                sizes.push_back(num_bytes);
+                copies.dsts.push_back(math::advance_ptr(peer_buffers[rank_offset - 1], shard_offset));
+                copies.srcs.push_back(math::advance_ptr(context.buffer, src_offset));
+                copies.sizes.push_back(num_bytes);
             }
         }
 
@@ -104,17 +97,29 @@ static void __instantiate_kernel() {{
             if ((*src_buckets)[bucket_idx].offset == shard_offset)
                 continue;
 
-            dst_ptrs.push_back(math::advance_ptr(context.buffer, shard_offset));
-            src_ptrs.push_back(math::advance_ptr(context.buffer, (*src_buckets)[bucket_idx].offset));
-            sizes.push_back(num_bytes);
+            copies.dsts.push_back(math::advance_ptr(context.buffer, shard_offset));
+            copies.srcs.push_back(math::advance_ptr(context.buffer, (*src_buckets)[bucket_idx].offset));
+            copies.sizes.push_back(num_bytes);
         }
 
+        const auto num_remote_copies = peer_buffers.size() * static_cast<std::size_t>(num_buckets);
+        const bool parallel = copy_engine->use_parallel(
+            num_buckets, num_shard_bytes, nvl_bandwidth, copies.sizes.size() > num_remote_copies);
+
         // Wait arrival & push & write
-        driver::copy_engine_sync(stream, driver::increase_seq_idx(stream, seq_idx), write_signals, wait_signals);
-        driver::copy_engine_push(stream, dst_ptrs, src_ptrs, sizes);
-        driver::copy_engine_sync(stream, driver::increase_seq_idx(stream, seq_idx), write_signals, wait_signals);
+        copy_engine->sync(stream, driver::increase_seq_idx(stream, seq_idx));
+        try {
+            if (parallel)
+                copy_engine->push_parallel(stream, copies, num_buckets);
+            else
+                driver::copy_engine_push(stream, copies.dsts, copies.srcs, copies.sizes);
+        } catch (...) {
+            best_effort_cleanup("copy-engine comm drain", [&] { stream.synchronize(); });
+            throw;
+        }
+        copy_engine->sync(stream, driver::increase_seq_idx(stream, seq_idx));
     } else if (context.num_rdma_ranks > 1 and context.num_nvl_ranks > 1) {
-        // Hybrid: one SM issues RDMA to one peer with `kNumQPsPerChunk` QPs, the CE forwards arrived chunks over NVLink
+        // Hybrid: one SM issues RDMA to one peer with `kNumQPsPerChunk` QPs, the CE forwards arrived chunks over ICN
         constexpr int kNumThreads = 256;
         constexpr int kNumQPsPerChunk = layout::AllGatherSignals::kNumQPsPerChunk;
         EP_HOST_ASSERT(context.num_rdma_ranks <= runtime::get()->device.get_num_sms() and "Insufficient SMs for RDMA peers");
@@ -126,8 +131,8 @@ static void __instantiate_kernel() {{
 
         // Choose the number of chunks by estimating the single-stream CE timeline: the CE pushes the local shard, then
         // forwards each chunk wave (one chunk from every RDMA peer) once it lands, paying a launch gap per wave.
-        // The chunk is floored so that each QP puts at least 512 KiB, where the NIC efficiency is stable
-        constexpr int kNumMinChunkBytes = 4 * 1024 * 1024;
+        // Floor chunks so each QP puts at least 256 KiB (allowing finer RDMA/CE pipeline overlap)
+        constexpr int kNumMinChunkBytes = 1 * 1024 * 1024;
         const auto push_t = num_shard_bytes * (context.num_nvl_ranks - 1) / nvl_bandwidth;
         const auto rdma_t = num_shard_bytes * (context.num_rdma_ranks - 1) / rdma_bandwidth;
         const auto forward_t = push_t * (context.num_rdma_ranks - 1);
@@ -148,10 +153,20 @@ static void __instantiate_kernel() {{
             4 * 1024, layout::ChunkStorage::kNumBytes
         ));
 
-        // One completion signal per chunk on every QP
+        // One completion signal per coalesced wave on every QP (consecutive small buckets share a wave)
         int num_chunks = 0;
-        for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx)
-            num_chunks += static_cast<int>(math::ceil_div<int64_t>(buckets[bucket_idx].num_bytes, num_chunk_bytes));
+        int64_t acc_wave_bytes = 0;
+        for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
+            const auto num_bucket_bytes = buckets[bucket_idx].num_bytes;
+            for (int64_t chunk_offset = 0; chunk_offset < num_bucket_bytes; chunk_offset += num_chunk_bytes) {
+                acc_wave_bytes += std::min<int64_t>(num_bucket_bytes - chunk_offset, num_chunk_bytes);
+                const bool is_last = (bucket_idx + 1 == num_buckets) and (chunk_offset + num_chunk_bytes >= num_bucket_bytes);
+                if (acc_wave_bytes >= num_chunk_bytes or is_last) {
+                    ++ num_chunks;
+                    acc_wave_bytes = 0;
+                }
+            }
+        }
         EP_HOST_ASSERT(num_chunks <= layout::AllGatherSignals::kNumMaxChunks and "Too many chunks");
 
         // Compile
@@ -183,7 +198,7 @@ static void __instantiate_kernel() {{
             buckets
         );
 
-        // NVLink peers' buffers
+        // LSA peers' buffers
         std::vector<void*> lsa_buffers;
         lsa_buffers.reserve(context.num_nvl_ranks - 1);
         for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
@@ -191,52 +206,64 @@ static void __instantiate_kernel() {{
             lsa_buffers.push_back(context.get_sym_ptr(context.buffer, peer_rank_idx));
         }
 
-        std::vector<size_t> sizes;
-        std::vector<void*> dst_ptrs, src_ptrs;
+        driver::CopyBatch copies;
         const auto push_to_nvl_peers = [&](const int64_t& src_offset, const size_t& num_bytes) {
             const auto src_ptr = math::advance_ptr(context.buffer, src_offset);
             for (const auto& lsa_buffer: lsa_buffers) {
-                src_ptrs.push_back(src_ptr);
-                dst_ptrs.push_back(math::advance_ptr(lsa_buffer, src_offset));
-                sizes.push_back(num_bytes);
+                copies.srcs.push_back(src_ptr);
+                copies.dsts.push_back(math::advance_ptr(lsa_buffer, src_offset));
+                copies.sizes.push_back(num_bytes);
             }
         };
-        const auto flush_pushes = [&]() {
-            driver::copy_engine_push(stream, dst_ptrs, src_ptrs, sizes);
-            src_ptrs.clear();
-            dst_ptrs.clear();
-            sizes.clear();
+        const auto flush_pushes = [&](const int num_items, const int64_t wave_shard_bytes) {
+            if (copies.sizes.empty())
+                return;
+            const bool parallel = copy_engine != nullptr and
+                copy_engine->use_parallel(num_items, wave_shard_bytes, nvl_bandwidth, false);
+            if (parallel)
+                copy_engine->push_parallel(stream, copies, num_items);
+            else
+                driver::copy_engine_push(stream, copies.dsts, copies.srcs, copies.sizes);
+            copies.clear();
         };
 
-        // Local shards over NVLink
+        // Local shards over ICN
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& [offset, num_bytes] = buckets[bucket_idx];
             push_to_nvl_peers(offset + context.rank_idx * num_bytes, num_bytes);
         }
-        flush_pushes();
+        flush_pushes(num_buckets, num_shard_bytes);
 
-        // Forward RDMA results over NVLink, chunk by chunk
+        // Forward RDMA results over ICN, wave by wave (coalescing small buckets into one wait + push batch)
         auto& signals = static_cast<layout::BucketWorkspace*>(context.workspace)->signals[context_idx].all_gather;
         std::vector<uint64_t*> wait_signals(kNumQPsPerChunk);
-        int chunk_idx = 0;
+        int wave_idx = 0;
+        int wave_items = 0;
+        int64_t wave_bytes = 0;
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& [offset, num_bucket_bytes] = buckets[bucket_idx];
-            for (int64_t chunk_offset = 0; chunk_offset < num_bucket_bytes; chunk_offset += num_chunk_bytes, ++ chunk_idx) {
-                // Wait for all RDMA peers to finish this chunk on every QP
-                for (int qp_idx = 0; qp_idx < kNumQPsPerChunk; ++ qp_idx)
-                    wait_signals[qp_idx] = signals.tails[qp_idx] + chunk_idx;
-                driver::copy_engine_wait(stream, wait_signals, context.num_rdma_ranks - 1);
-
+            for (int64_t chunk_offset = 0; chunk_offset < num_bucket_bytes; chunk_offset += num_chunk_bytes) {
                 const auto num_bytes = std::min<int64_t>(num_bucket_bytes - chunk_offset, num_chunk_bytes);
                 for (int rank_offset = 1; rank_offset < context.num_rdma_ranks; ++ rank_offset) {
                     const int peer_rank_idx = (context.rdma_rank_idx + rank_offset) % context.num_rdma_ranks;
                     const auto src_rank_idx = peer_rank_idx * context.num_nvl_ranks + context.nvl_rank_idx;
                     push_to_nvl_peers(offset + src_rank_idx * num_bucket_bytes + chunk_offset, num_bytes);
                 }
-                flush_pushes();
+                wave_items += context.num_rdma_ranks - 1;
+                wave_bytes += num_bytes;
+                const bool is_last = (bucket_idx + 1 == num_buckets) and (chunk_offset + num_chunk_bytes >= num_bucket_bytes);
+                if (wave_bytes >= num_chunk_bytes or is_last) {
+                    for (int qp_idx = 0; qp_idx < kNumQPsPerChunk; ++ qp_idx)
+                        wait_signals[qp_idx] = signals.tails[qp_idx] + wave_idx;
+                    driver::copy_engine_wait(stream, wait_signals, context.num_rdma_ranks - 1);
+                    flush_pushes(wave_items, wave_bytes * (context.num_rdma_ranks - 1));
+                    ++ wave_idx;
+                    wave_items = 0;
+                    wave_bytes = 0;
+                }
             }
         }
-        EP_HOST_ASSERT(chunk_idx == num_chunks);
+        EP_HOST_ASSERT(wave_idx == num_chunks);
 
         // Exit barrier is in the epilogue
     }

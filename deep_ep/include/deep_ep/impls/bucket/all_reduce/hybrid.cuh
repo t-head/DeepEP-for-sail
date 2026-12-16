@@ -9,14 +9,6 @@
 
 namespace deep_ep::bucket {
 
-// As in dispatch, load each source block once and broadcast it to the scale-up destinations.
-template <int kNumNVLRanks>
-__device__ __forceinline__ void hybrid_ar_broadcast(const int8_t* src, int8_t* const* lsa_buffers,
-                                                    const int64_t& offset, const int& num_bytes,
-                                                    const int& lane_idx, const int& nvl_rank_idx) {
-    lsa_broadcast<kNumNVLRanks>(src, lsa_buffers, offset, num_bytes, lane_idx, nvl_rank_idx);
-}
-
 template <int kNumRDMARanks, int kNumNVLRanks,
           int kNumSMs,
           int kNumLocalWarpsPerGroup, int kNumIssueWarps, int kNumReduceWarps, int kNumBroadcastWarps,
@@ -34,7 +26,8 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
     // Check slots
     constexpr int kNumGlobalIssueWarps = kNumSMs * kNumIssueWarps;
     constexpr int kNumGlobalReduceWarps = kNumSMs * kNumReduceWarps;
-    constexpr int kNumSlots = layout::ChunkStorage::kNumBytes / kNumChunkBytes / kNumRDMARanks;
+    constexpr int kMaxSignalSlots = (layout::AllReduceSignals::kNumTotalSlots - kNumGlobalReduceWarps * kNumRDMARanks) / (2 * kNumRDMARanks);
+    constexpr int kNumSlots = std::min(layout::ChunkStorage::kNumBytes / kNumChunkBytes / kNumRDMARanks, kMaxSignalSlots);
     constexpr int kNumSignalSlots = 2 * kNumRDMARanks * kNumSlots + kNumGlobalReduceWarps * kNumRDMARanks;
     EP_STATIC_ASSERT(kNumRDMARanks > 1 and kNumRDMARanks <= 128 and kNumNVLRanks > 1,
                      "Unsupported hybrid topology");
@@ -83,13 +76,22 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
     const auto ag_tail = rs_tail + kNumRDMARanks * kNumSlots;
     const auto chunks = layout::ChunkView2D<kNumRDMARanks, kNumSlots, kNumChunkBytes>{workspace.chunk_storage};
 
-    // Every launch starts with fresh signal counters
-    EP_STATIC_ASSERT(sizeof(layout::AllReduceSignals) % sizeof(int4) == 0 and
-                     alignof(layout::AllReduceSignals) % alignof(int4) == 0,
-                     "Signals must be a multiple of int4");
-    constexpr int kNumSignalVecs = math::constexpr_ceil_div(kNumSignalSlots * sizeof(int64_t), sizeof(int4));
-    for (int i = sm_idx * kNumThreads + thread_idx; i < kNumSignalVecs; i += kNumSMs * kNumThreads)
-        reinterpret_cast<int4*>(&signals)[i] = make_int4(0, 0, 0, 0);
+    // Every launch starts with fresh signal counters; zero only the slots used by this call.
+    int num_total_chunks = 0;
+    for (int b = 0; b < num_buckets; ++ b)
+        num_total_chunks += static_cast<int>(math::ceil_div<int64_t>(buckets[b].num_bytes, kNumChunkBytes));
+    const int num_used_slots = min(kNumSlots, math::ceil_div(num_total_chunks, kNumNVLRanks * kNumRDMARanks));
+    const int global_thread_idx = sm_idx * kNumThreads + thread_idx;
+    const int total_threads = kNumSMs * kNumThreads;
+    for (int i = global_thread_idx; i < kNumRDMARanks * num_used_slots; i += total_threads) {
+        const int owner = i / num_used_slots;
+        const int slot = i % num_used_slots;
+        ptx::st_relaxed_sys(bcst_head + owner * kNumSlots + slot, int64_t(0));
+        ptx::st_relaxed_sys(rs_tail + owner * kNumSlots + slot, int64_t(0));
+    }
+    for (int i = global_thread_idx; i < kNumGlobalReduceWarps * kNumRDMARanks; i += total_threads)
+        ptx::st_relaxed_sys(ag_tail + i, int64_t(0));
+    __ppu_wait_vstcnt(0);
 
     comm::gpu_barrier<true, kNumRDMARanks, kNumNVLRanks,
                       kNumSMs, kNumThreads, kNumQPs,
@@ -107,12 +109,13 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
             num_buckets, buckets, nvl_rank_idx + kNumNVLRanks * global_group_idx);
         while (iterator.next()) {
             const auto local_buffer = lsa_buffers[nvl_rank_idx];
-            lsa_reduce<kNumNVLRanks, kNumLocalWarpsPerGroup, 4, 2, kWithScale>(
+            lsa_reduce<kNumNVLRanks, kNumLocalWarpsPerGroup, 4, 4, kWithScale>(
                 lsa_buffers, nvl_rank_idx, group_warp_idx, lane_idx,
                 iterator.bucket.offset + iterator.chunk_offset_in_bucket, iterator.num_chunk_bytes, scale,
-                [=](const int64_t& offset, uint4& value) { ptx::bulk_store_local_cg(local_buffer + offset, value); },
-                [=](const int64_t& offset, const float4& value) { *reinterpret_cast<float4*>(local_buffer + offset) = value; });
-            ptx::tma_store_wait();
+                [=](const int64_t& offset, uint4& value) { lsa_bulk_store_local(local_buffer + offset, value); },
+                [=](const int64_t& offset, const float4& value) { __stcg(reinterpret_cast<float4*>(local_buffer + offset), value); });
+            __ppu_wait_vstcnt(0);
+            __ppu_threadfence_system_uncache();
             // Notify the issue warp
             ptx::named_barrier_unaligned<(kNumLocalWarpsPerGroup + 1) * 32>(kLocalBarrierBaseIdx + group_idx);
         }
@@ -132,7 +135,7 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                 if (ptx::elect_one_sync()) {
                     // Wait until the previous generation has been consumed
                     comm::timeout_while<kNumTimeoutCycles>([&](const bool& last) {
-                        const auto head = ptx::ld_acquire_sys(bcst_head + owner * kNumSlots + slot);
+                        const auto head = ptx::ld_volatile<int64_t>(bcst_head + owner * kNumSlots + slot);
                         if (last and head < round)
                             printf("Hybrid all_reduce credit timeout r=%d n=%d owner=%d chunk=%d slot=%d round=%d head=%lld\n",
                                    rdma_rank_idx, nvl_rank_idx, owner, iterator.chunk_idx, slot, round,
@@ -145,7 +148,7 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                 if (ptx::elect_one_sync()) {
                     auto* tail = rs_tail + rdma_rank_idx * kNumSlots + slot;
                     if (owner == rdma_rank_idx) {
-                        ptx::red_add_rel_sys(tail, static_cast<int64_t>(1));
+                        ptx::red_add(tail, static_cast<int64_t>(1));
                     } else {
                         gin.put<pcclTeamTagRail>(
                             chunks.get_chunk_ptr(rdma_rank_idx, slot), math::advance_ptr<void>(buffer, iterator.bucket.offset + iterator.chunk_offset_in_bucket),
@@ -172,7 +175,7 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                 // NOTES: New arrivals also acknowledge consumption of the previous result
                 for (int source = lane_idx; source < kNumRDMARanks; source += 32) {
                     comm::timeout_while<kNumTimeoutCycles>([&](const bool& last) {
-                        const auto tail = ptx::ld_acquire_sys(rs_tail + source * kNumSlots + slot);
+                        const auto tail = ptx::ld_volatile<int64_t>(rs_tail + source * kNumSlots + slot);
                         if (last and tail < target)
                             printf("Hybrid all_reduce RS timeout r=%d n=%d source=%d chunk=%d slot=%d target=%d tail=%lld\n",
                                    rdma_rank_idx, nvl_rank_idx, source, iterator.chunk_idx, slot, target,
@@ -181,19 +184,16 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                     });
                 }
                 __syncwarp();
-                // Copy the local partial sum, then add received node shards in the original order.
-                ptx::bulk_copy_warp<int4, 4, false>(static_cast<const int4*>(input), static_cast<int4*>(out),
-                                                  iterator.num_chunk_bytes / sizeof(int4), lane_idx);
-                for (int step = 1; step < kNumRDMARanks; ++ step) {
-                    const int source = (rdma_rank_idx + step) % kNumRDMARanks;
-                    reduce_add_local<false>(out, chunks.get_chunk_ptr(source, slot),
-                                            iterator.num_chunk_bytes, scale, lane_idx);
-                }
-                ptx::tma_store_wait();
+                // Fused local + remote node shard reduction in one pass (avoids redundant copy + RMW)
+                reduce_local_all_peers<kNumRDMARanks>(
+                    out, input, rdma_rank_idx, iterator.num_chunk_bytes, lane_idx,
+                    [&](const int& source) { return chunks.get_chunk_ptr(source, slot); });
+                __ppu_wait_vstcnt(0);
+                __ppu_threadfence_system_uncache();
                 __syncwarp();
                 if (ptx::elect_one_sync())
-                    ptx::red_add_rel_sys(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx,
-                                        static_cast<int64_t>(1));
+                    ptx::red_add(ag_tail + global_reduce_warp_idx * kNumRDMARanks + rdma_rank_idx,
+                                 static_cast<int64_t>(1));
                 __syncwarp();
 
                 #pragma unroll 1
@@ -226,7 +226,7 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
             while (ptx::any(delivered < length)) {
                 unsigned ready = 0;
                 comm::timeout_while<kNumTimeoutCycles>([&](const bool& last) {
-                    const auto arrived = delivered < length ? ptx::ld_acquire_sys(ag_tail + global_reduce_warp_idx * kNumRDMARanks + peer) : delivered;
+                    const auto arrived = delivered < length ? ptx::ld_volatile<int64_t>(ag_tail + global_reduce_warp_idx * kNumRDMARanks + peer) : delivered;
                     ready = ptx::gather(arrived > delivered);
                     if (last and delivered < length and arrived <= delivered)
                         printf("Hybrid all_reduce AG timeout r=%d n=%d owner=%d j=%d delivered=%d length=%d tail=%lld\n",
@@ -252,12 +252,18 @@ hybrid_all_reduce(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                     num_bytes = ptx::exchange(num_bytes, selected_lane_idx);
                     offset = ptx::exchange(offset, selected_lane_idx);
                     const int slot = chunk_idx / (kNumNVLRanks * kNumRDMARanks) % kNumSlots;
-                    const auto src = owner == rdma_rank_idx
-                        ? static_cast<const int8_t*>(chunks.get_chunk_ptr(rdma_rank_idx, slot))
-                        : math::advance_ptr<const int8_t>(buffer, offset);
-                    hybrid_ar_broadcast<kNumNVLRanks>(src, lsa_buffers, offset, num_bytes, lane_idx, nvl_rank_idx);
+                    if (owner == rdma_rank_idx) {
+                        lsa_broadcast<kNumNVLRanks, /*kSkipSelf=*/false>(
+                            static_cast<const int8_t*>(chunks.get_chunk_ptr(rdma_rank_idx, slot)),
+                            lsa_buffers, offset, num_bytes, lane_idx, nvl_rank_idx);
+                    } else {
+                        // Remote RDMA put already placed the reduced chunk in local `buffer + offset`.
+                        lsa_broadcast<kNumNVLRanks, /*kSkipSelf=*/true>(
+                            math::advance_ptr<const int8_t>(buffer, offset),
+                            lsa_buffers, offset, num_bytes, lane_idx, nvl_rank_idx);
+                    }
                     if (ptx::elect_one_sync())
-                        ptx::red_add_rel_sys(bcst_head + owner * kNumSlots + slot, static_cast<int64_t>(1));
+                        ptx::red_add(bcst_head + owner * kNumSlots + slot, static_cast<int64_t>(1));
                     __syncwarp();
                     ready &= ready - 1;
                 }

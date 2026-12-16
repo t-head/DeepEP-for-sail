@@ -18,7 +18,7 @@ hybrid_all_gather(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
                   const int rdma_rank_idx, const int nvl_rank_idx, const int rank_idx,
                   const __grid_constant__ comm::BucketList buckets) {
     // One SM per RDMA peer, one warp per QP
-    EP_STATIC_ASSERT(kNumRDMARanks > 1 and kNumNVLRanks > 1, "Hybrid all-gather requires both RDMA and NVLink ranks");
+    EP_STATIC_ASSERT(kNumRDMARanks > 1 and kNumNVLRanks > 1, "Hybrid all-gather requires both RDMA and LSA ranks");
     EP_STATIC_ASSERT(kNumNVLRanks <= kNumThreads and kNumQPsPerChunk * 32 <= kNumThreads, "Insufficient threads");
 
     // Indices: SM index is the destination RDMA rank, warp index is the QP index
@@ -31,12 +31,13 @@ hybrid_all_gather(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
     auto& bucket_signals = static_cast<layout::BucketWorkspace*>(workspace_ptr)->signals[kContextIdx];
     auto& signals = bucket_signals.all_gather;
 
-    // Clear tails
+    // Clear tails (L1-bypassing so entry barrier needs no L1 flush)
     for (int i = sm_idx * kNumThreads + thread_idx; i < num_chunks; i += kNumRDMARanks * kNumThreads) {
         #pragma unroll
         for (int j = 0; j < kNumQPsPerChunk; ++ j)
-            signals.tails[j][i] = 0;
+            ptx::st_relaxed_sys(&signals.tails[j][i], uint64_t(0));
     }
+    __ppu_wait_vstcnt(0);
 
     // Entry barrier: make the cleared tails visible before any peer signals
     // NOTES: no flush is needed, the previous puts are already confirmed by the tail signals
@@ -50,32 +51,43 @@ hybrid_all_gather(const pcclDevComm_t pccl_dev_comm, const pcclWindow_t window,
     if (sm_idx == rdma_rank_idx or warp_idx >= kNumQPsPerChunk)
         return;
 
-    // Issue in order: each QP sends its own part of every chunk and signals once per chunk
+    // Issue in order: coalesce consecutive small buckets into waves of at least `num_chunk_bytes`
+    // so each QP signals once per wave instead of once per bucket.
     if (ptx::elect_one_sync()) {
-        int chunk_idx = 0;
+        int wave_idx = 0;
+        int64_t wave_bytes = 0;
         for (int bucket_idx = 0; bucket_idx < num_buckets; ++ bucket_idx) {
             const auto& [bucket_offset, num_bucket_bytes] = buckets[bucket_idx];
             const auto shard_ptr = math::advance_ptr(buffer, bucket_offset + rank_idx * num_bucket_bytes);
-            for (int64_t chunk_offset = 0; chunk_offset < num_bucket_bytes; chunk_offset += num_chunk_bytes, ++ chunk_idx) {
+            for (int64_t chunk_offset = 0; chunk_offset < num_bucket_bytes; chunk_offset += num_chunk_bytes) {
                 // Split the chunk evenly across QPs, only the last chunk of a bucket may be uneven
                 const auto num_bytes_in_chunk = static_cast<int>(min(num_bucket_bytes - chunk_offset, static_cast<int64_t>(num_chunk_bytes)));
                 const auto num_bytes_per_qp = math::align(math::ceil_div(num_bytes_in_chunk, kNumQPsPerChunk), kNumRDMAAlignmentBytes);
                 const auto qp_offset = min(warp_idx * num_bytes_per_qp, num_bytes_in_chunk);
                 const auto num_bytes = min(num_bytes_per_qp, num_bytes_in_chunk - qp_offset);
 
-                // NOTES: always signal even if this QP has nothing to send, so that the CE waits stay uniform
-                // PCCL has no WeakVASignalInc; its ordered VA signal is the publish
-                // interface. Keep per-chunk/per-QP tail accounting; runtime semantics
-                // and performance are not yet validated.
-                const pcclGin_VASignalInc remote_action {
-                    .signalWindow = window,
-                    .signalOffset = gin.get_sym_offset(signals.tails[warp_idx] + chunk_idx),
-                };
-                if (num_bytes > 0) {
-                    const auto ptr = math::advance_ptr(shard_ptr, chunk_offset + qp_offset);
-                    gin.put<pcclTeamTagRail>(ptr, ptr, num_bytes, sm_idx, 0, remote_action);
+                wave_bytes += num_bytes_in_chunk;
+                const bool is_last_chunk = (bucket_idx + 1 == num_buckets) and (chunk_offset + num_chunk_bytes >= num_bucket_bytes);
+                const bool flush_wave = (wave_bytes >= num_chunk_bytes) or is_last_chunk;
+
+                if (not flush_wave) {
+                    if (num_bytes > 0) {
+                        const auto ptr = math::advance_ptr(shard_ptr, chunk_offset + qp_offset);
+                        gin.put<pcclTeamTagRail>(ptr, ptr, num_bytes, sm_idx, 0);
+                    }
                 } else {
-                    gin.signal<pcclTeamTagRail>(sm_idx, remote_action);
+                    const pcclGin_VASignalInc remote_action {
+                        .signalWindow = window,
+                        .signalOffset = gin.get_sym_offset(signals.tails[warp_idx] + wave_idx),
+                    };
+                    if (num_bytes > 0) {
+                        const auto ptr = math::advance_ptr(shard_ptr, chunk_offset + qp_offset);
+                        gin.put<pcclTeamTagRail>(ptr, ptr, num_bytes, sm_idx, 0, remote_action);
+                    } else {
+                        gin.signal<pcclTeamTagRail>(sm_idx, remote_action);
+                    }
+                    ++ wave_idx;
+                    wave_bytes = 0;
                 }
             }
         }

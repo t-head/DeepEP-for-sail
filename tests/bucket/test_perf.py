@@ -59,13 +59,16 @@ def measure(fn: Callable[[], Any], group: dist.ProcessGroup, flush: torch.Tensor
         fn()
     torch.cuda.synchronize()
 
-    # Keep cache flushing and rank synchronization outside the measured interval
+    # Align GPU starts without exposing CPU barrier-release skew or host submission gaps.
     start_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
     end_events = [torch.cuda.Event(enable_timing=True) for _ in range(num_tests)]
+    barrier_works = []
     for start, end in zip(start_events, end_events, strict=True):
         flush.zero_()
-        dist.barrier(group=group)
         torch.cuda._sleep(NUM_SLEEP_CYCLES)
+        barrier = dist.barrier(group=group, async_op=True)
+        barrier.block_current_stream()
+        barrier_works.append(barrier)
         start.record()
         fn()
         end.record()

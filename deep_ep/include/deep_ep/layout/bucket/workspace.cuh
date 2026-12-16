@@ -5,6 +5,7 @@
 #include <deep_ep/layout/common/barrier.cuh>
 #include <deep_ep/layout/bucket/chunk.cuh>
 #include <deep_ep/layout/bucket/copy_engine.cuh>
+#include <deep_ep/layout/bucket/lsa_sync.cuh>
 #include <deep_ep/layout/bucket/reduce_scatter.cuh>
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
@@ -17,6 +18,7 @@ struct alignas(kNumRDMAAlignmentBytes) BucketSignals {
     AllGatherSignals all_gather;
     ReduceScatterSignals reduce_scatter;
     AllReduceSignals all_reduce;
+    LsaSyncSignals lsa_sync;
 };
 EP_STATIC_ASSERT(sizeof(BucketSignals) * kNumMaxContexts <= kNumMaxSignalBytes, "Too many signals");
 

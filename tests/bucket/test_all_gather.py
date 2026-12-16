@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import deep_ep
 from distributed_test_utils import init_dist, spawn_with_store
 from deep_ep.utils.envs import dist_print
-from deep_ep.utils.testing import bench, bench_kineto, parse_num_bytes
+from deep_ep.utils.testing import bench, parse_num_bytes
 
 
 @torch.inference_mode()
@@ -84,15 +84,48 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace) -> Non
                 assert dst.data_ptr() == gathered.data_ptr()
                 assert torch.equal(dst, reference)
 
+        pending = []
+        for i in range(0, len(gathered_tensors), 2):
+            buckets = gathered_tensors[i:i + 2]
+            srcs = []
+            for j, gathered in enumerate(buckets):
+                shard_numel = gathered.numel() // num_ranks
+                if j == 0:
+                    src = torch.empty(shard_numel, dtype=torch.float32, device='cuda')
+                else:
+                    src = gathered[rank_idx * shard_numel:(rank_idx + 1) * shard_numel]
+                src.fill_(i * 100 + j * 10 + rank_idx)
+                srcs.append(src)
+            pending.append((i, buckets, buffer.all_gather(srcs, dsts=buckets, group=group, num_sms=num_sms)))
+            del srcs, src
+
+        churn = [torch.empty(gathered.numel() // num_ranks, dtype=torch.float32, device='cuda').fill_(-1)
+                 for gathered in gathered_tensors]
+        for i, buckets, handle in reversed(pending):
+            for j, (dst, gathered) in enumerate(zip(handle.wait(), buckets, strict=True)):
+                assert dst.data_ptr() == gathered.data_ptr()
+                shard_numel = gathered.numel() // num_ranks
+                for peer in range(num_ranks):
+                    expected = i * 100 + j * 10 + peer
+                    assert torch.all(dst[peer * shard_numel:(peer + 1) * shard_numel] == expected).item()
+        del churn, pending
+
+        buckets = gathered_tensors[:2]
+        shard_numels = [gathered.numel() // num_ranks for gathered in buckets]
+        shared_src = torch.full((max(shard_numels),), rank_idx, dtype=torch.float32, device='cuda')
+        handle = buffer.all_gather([shared_src[:numel] for numel in shard_numels], dsts=buckets,
+                                   group=group, num_sms=num_sms)
+        del shared_src
+        for dst, shard_numel in zip(handle.wait(), shard_numels, strict=True):
+            for peer in range(num_ranks):
+                assert torch.all(dst[peer * shard_numel:(peer + 1) * shard_numel] == peer).item()
+
     # Perf NCCL
     shard_numel = perf_gathered.numel() // num_ranks
     src = perf_gathered[rank_idx * shard_numel:(rank_idx + 1) * shard_numel].normal_().add_(rank_idx)
     nccl_dst = torch.empty(perf_gathered.numel(), dtype=torch.float32, device='cuda')
     dist.all_gather_into_tensor(nccl_dst, src, group=group)
-    nccl_t = bench_kineto(
-        lambda: dist.all_gather_into_tensor(nccl_dst, src, group=group),
-        kernel_names='ncclDevKernel_AllGather', barrier_comm_profiling=True,
-        barrier=buffer.barrier)
+    nccl_t, _, _ = bench(lambda: dist.all_gather_into_tensor(nccl_dst, src, group=group))
 
     # Perf ours
     t, _, _ = bench(lambda: buffer.all_gather(src, num_sms=num_sms).wait())

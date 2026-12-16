@@ -46,8 +46,10 @@ public:
             kernel->kernel, options.stream, options.num_smem_bytes,
             options.grid_dim, options.block_dim, static_cast<int>(options.cluster_dim.x),
             options.cooperative, options.enable_pdl);
-        set_kernel_dispatch_config(jit::get_driver_function(kernel->kernel), KERNEL_DISPATCH_AUTO,
-                                   /*one_batch_per_ce=*/1, /*d2d_disp_ping_pong_en=*/1);
+        set_kernel_dispatch_config(
+            jit::get_driver_function(kernel->kernel), KERNEL_DISPATCH_AUTO,
+            /*one_batch_per_ce=*/1, /*d2d_disp_ping_pong_en=*/1,
+            static_cast<int>(options.grid_dim.x * options.grid_dim.y * options.grid_dim.z));
         EP_HGGC_UNIFIED_CHECK(jit::launch_kernel(kernel->kernel, config, std::forward<Args>(args)...));
     }
 };

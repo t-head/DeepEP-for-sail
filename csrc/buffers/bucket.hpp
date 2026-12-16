@@ -29,6 +29,7 @@
 #include "../kernels/bucket/all_gather.hpp"
 #include "../kernels/bucket/all_reduce.hpp"
 #include "../kernels/bucket/reduce_scatter.hpp"
+#include "../kernels/driver/api.hpp"
 #include "../runtime/jit.hpp"
 #include "../utils/event.hpp"
 #include "../utils/tensor.hpp"
@@ -41,11 +42,15 @@ public:
     torch::Tensor storage;
 
 private:
+    std::vector<std::unique_ptr<driver::CopyEngineGroup>> copy_engines;
+    std::vector<LsaTopology> lsa_topologies;
     int64_t num_storage_bytes;
     float nvl_bandwidth, rdma_bandwidth;
 
     // Allocator for operation indices in sequence
     mutable std::array<uint64_t, kNumMaxContexts> seq_indices = {};
+    // Last persistent LSA ring slot layout per context (triggers entry/exit sync on tier changes)
+    mutable std::array<LsaRingLayout, kNumMaxContexts> last_ring_layouts = {};
 
     static void check_disjoint(const std::vector<std::pair<uintptr_t, int64_t>>& ranges,
                                uintptr_t ptr, int64_t bytes) {
@@ -93,7 +98,7 @@ public:
         std::vector<std::tuple<int, int>> physical_domains;
         physical_domains.reserve(num_groups);
         int num_rdma_contexts = 0;
-        const auto num_requested_qps = get_env<int>("EP_BUCKET_NUM_QPS", 8);
+        const auto num_requested_qps = get_env<int>("EP_BUCKET_NUM_QPS", 16);
         EP_HOST_ASSERT(num_requested_qps > 0 and num_requested_qps <= kNumMaxQPs);
         for (const auto pccl_comm: pccl_comms) {
             physical_domains.push_back(comm::get_physical_domain_size(pccl_comm));
@@ -128,11 +133,47 @@ public:
             main_context->buffer,
             {num_storage_bytes},
             torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
+        copy_engines.resize(num_groups);
+        lsa_topologies.resize(num_groups);
+        for (int i = 0; i < num_groups; ++ i) {
+            const auto& context = *contexts[i];
+            if (context.num_nvl_ranks <= 1)
+                continue;
+            if (context.num_rdma_ranks == 1) {
+                lsa_topologies[i] = discover_lsa_topology(
+                    reinterpret_cast<pcclComm_t>(pccl_comms[i]),
+                    context.num_nvl_ranks, context.nvl_rank_idx,
+                    storage.get_device(), stream);
+            }
+
+            auto& signals = static_cast<layout::BucketWorkspace*>(context.workspace)->signals[i].copy_engine;
+            std::vector<void*> peer_buffers;
+            std::vector<uint64_t*> write_signals, wait_signals;
+            peer_buffers.reserve(context.num_nvl_ranks - 1);
+            write_signals.reserve(context.num_nvl_ranks - 1);
+            wait_signals.reserve(context.num_nvl_ranks - 1);
+            // Symmetric addresses stay valid until this context is finalized.
+            for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
+                const auto peer_rank_idx = (context.nvl_rank_idx + rank_offset) % context.num_nvl_ranks;
+                peer_buffers.push_back(context.get_sym_ptr(context.buffer, peer_rank_idx));
+                write_signals.push_back(
+                    static_cast<uint64_t*>(context.get_sym_ptr(signals.base, peer_rank_idx)) + context.nvl_rank_idx);
+                wait_signals.push_back(signals.base + peer_rank_idx);
+            }
+            copy_engines[i] = std::make_unique<driver::CopyEngineGroup>(
+                std::move(peer_buffers), std::move(write_signals), std::move(wait_signals), storage.get_device());
+        }
         rollback.release();
     }
 
     ~BucketBuffer() noexcept(false) override {
         destroy_on_destruction("bucket");
+    }
+
+    int get_lsa_num_rings(const int& context_idx) const {
+        EP_HOST_ASSERT(not destroyed);
+        EP_HOST_ASSERT(context_idx >= 0 and context_idx < static_cast<int>(lsa_topologies.size()));
+        return lsa_topologies[context_idx].num_rings;
     }
 
     std::tuple<std::vector<torch::Tensor>, EventHandle, int> reduce_scatter(
@@ -201,7 +242,8 @@ public:
             num_buckets, buckets,
             context->num_rdma_ranks, context->num_nvl_ranks,
             num_sms, context->num_allocated_qps, context->num_gpu_timeout_cycles,
-            scale, comm_precision, context_idx, comm_stream);
+            scale, comm_precision, context_idx, contexts.size() > 1,
+            nvl_bandwidth, lsa_topologies[context_idx], last_ring_layouts[context_idx], comm_stream);
 
         auto event = stream_control_epilogue();
         return {dsts, event, num_sms};
@@ -264,7 +306,8 @@ public:
         comm::stream_wait(comm_stream, compute_stream);
         launch_all_reduce(
             *context, num_buckets, buckets, context_idx,
-            num_sms, context->num_gpu_timeout_cycles, scale, comm_stream);
+            num_sms, context->num_gpu_timeout_cycles, scale, contexts.size() > 1,
+            nvl_bandwidth, lsa_topologies[context_idx], last_ring_layouts[context_idx], comm_stream);
 
         auto event = stream_control_epilogue();
         return {dsts, event, num_sms};
@@ -345,7 +388,7 @@ public:
         const auto compute_stream = at::cuda::getCurrentCUDAStream();
         const auto comm_stream = comm::get_comm_stream();
         comm::stream_wait(comm_stream, compute_stream);
-        launch_all_gather(*context, num_buckets, buckets, src_buckets, context_idx,
+        launch_all_gather(*context, copy_engines[context_idx].get(), num_buckets, buckets, src_buckets, context_idx,
                           seq_indices[context_idx], nvl_bandwidth, rdma_bandwidth, comm_stream);
 
         // Record and epilogue
@@ -370,6 +413,7 @@ public:
             comm::barrier(*context, context->barrier_signals, at::cuda::getCurrentCUDAStream(),
                           context->num_gpu_timeout_cycles, true, true);
         }
+        copy_engines.clear();
         for (const auto& item: contexts)
             item->finalize();
 
@@ -392,6 +436,8 @@ static void register_apis(pybind11::module_& m) {
              py::arg("explicitly_destroy") = false)
         .def_readonly("contexts", &BucketBuffer::contexts)
         .def_readonly("storage", &BucketBuffer::storage)
+        .def("get_lsa_num_rings", &BucketBuffer::get_lsa_num_rings,
+             py::arg("context_idx") = 0)
         .def("reduce_scatter", &BucketBuffer::reduce_scatter,
              py::arg("srcs"),
              py::arg("context_idx"),
