@@ -63,20 +63,16 @@ __device__ __forceinline__ float4 ld_volatile_f32x4(const void* ptr) {
     return make_float4(p[0], p[1], p[2], p[3]);
 }
 
-// Non-volatile bulk stores for LSA collectives (visibility is enforced by the exit system fence/barrier).
-// Remote store uses rtmd=1 matching bulk_load_remote for optimal ICN routing.
+// Non-volatile bulk stores for LSA collectives (converged in `ptx.cuh`).
 __device__ __forceinline__ void lsa_bulk_store_remote(void* ptr, uint4& val) {
-    __ppu_remote_store_bulk_b32x4(ptr, val, 1);
+    ptx::bulk_store_remote(ptr, val);
 }
 
 __device__ __forceinline__ void lsa_bulk_store_local(void* ptr, uint4& val) {
-    __ppu_global_stcg_bulk_b32x4(ptr, val);
+    ptx::bulk_store_local(ptr, val);
 }
 
-// Per-CTA 2-phase LSA barrier: CTA `sm_idx` synchronizes directly with CTA `sm_idx` on all
-// LSA peers, eliminating full-grid cooperative barriers and `this_grid().sync()` overhead.
-// Uses O(1) memory per SM independent of rank count (scales cleanly from 2 to 64+ LSA ranks)
-// and restricts `ld_acquire_sys` polling to a single thread per CTA to minimize cache-flush traffic.
+// Per-CTA 2-phase LSA barrier wrapper (shared implementation in `comm/barrier.cuh`).
 template <int kNumRanks, int kNumSMs, int kNumThreads, int64_t kNumTimeoutCycles, bool kWaitWrites>
 __device__ __forceinline__ void lsa_block_barrier(
     const comm::PCCLGin& gin,
@@ -84,79 +80,8 @@ __device__ __forceinline__ void lsa_block_barrier(
     const int& rank_idx, const int& sm_idx, const int& thread_idx) {
     EP_STATIC_ASSERT(kNumSMs <= layout::LsaSyncSignals::kNumMaxBlockBarriers,
                      "Too many SMs for per-CTA LSA barrier");
-    if constexpr (kWaitWrites) {
-        // Drain every warp's local and remote stores before signaling peers.
-        __ppu_wait_vstcnt(0);
-        __syncthreads();
-    }
-
-    auto& slot = lsa_sync.block_barriers[sm_idx];
-    if constexpr (kNumRanks <= 32) {
-        if (thread_idx < 32) {
-            uint64_t counter = 0;
-            if (thread_idx == 0)
-                counter = ptx::ld_volatile<uint64_t>(&slot.counter);
-            const int status = __shfl_sync(0xffffffff, static_cast<int>(counter & 3), 0);
-            const int phase = status & 1;
-            const int sign = status >> 1;
-            int* const signal_ptr = slot.signals + phase;
-
-            if (thread_idx < kNumRanks) {
-                int* const dst_ptr = gin.get_sym_ptr<pcclTeamTagLsa>(signal_ptr, thread_idx);
-                ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
-            }
-            __syncwarp();
-
-            if (thread_idx == 0) {
-                ptx::st_relaxed_sys(&slot.counter, counter + 1);
-                const int target = sign ? 0 : kNumRanks;
-                comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
-                    const int signal = ptx::ld_acquire_sys<int>(signal_ptr);
-                    if (signal == target)
-                        return true;
-                    if (is_last_check) {
-                        printf("DeepEP LSA block barrier timeout: rank=%d sm=%d signal=%d target=%d phase=%d\n",
-                               rank_idx, sm_idx, signal, target, phase);
-                    }
-                    return false;
-                });
-            }
-        }
-        __syncthreads();
-    } else {
-        __shared__ uint64_t s_counter;
-        if (thread_idx == 0)
-            s_counter = ptx::ld_volatile<uint64_t>(&slot.counter);
-        __syncthreads();
-
-        const uint64_t counter = s_counter;
-        const int status = static_cast<int>(counter & 3);
-        const int phase = status & 1;
-        const int sign = status >> 1;
-        int* const signal_ptr = slot.signals + phase;
-
-        for (int i = thread_idx; i < kNumRanks; i += kNumThreads) {
-            int* const dst_ptr = gin.get_sym_ptr<pcclTeamTagLsa>(signal_ptr, i);
-            ptx::red_add_rel_sys(dst_ptr, sign ? -1 : 1);
-        }
-        __syncthreads();
-
-        if (thread_idx == 0) {
-            ptx::st_relaxed_sys(&slot.counter, counter + 1);
-            const int target = sign ? 0 : kNumRanks;
-            comm::timeout_while<kNumTimeoutCycles>([&](const bool& is_last_check) {
-                const int signal = ptx::ld_acquire_sys<int>(signal_ptr);
-                if (signal == target)
-                    return true;
-                if (is_last_check) {
-                    printf("DeepEP LSA block barrier timeout: rank=%d sm=%d signal=%d target=%d phase=%d\n",
-                           rank_idx, sm_idx, signal, target, phase);
-                }
-                return false;
-            });
-        }
-        __syncthreads();
-    }
+    comm::lsa_block_barrier<kNumRanks, kNumThreads, kNumTimeoutCycles, kWaitWrites>(
+        gin, lsa_sync.block_barriers[sm_idx], rank_idx, sm_idx, thread_idx);
 }
 
 template <int kBatchSize, int kNumBlocks, typename peer_ptr_func_t>
@@ -272,6 +197,27 @@ __device__ __forceinline__ void lsa_reduce_blocks(int8_t* const* lsa_buffers, co
         });
 }
 
+// Iterates remote peers `(rank_idx + 1) % kNumRanks ... (rank_idx + kNumRanks - 1) % kNumRanks`.
+// Fully unrolls for <= 16 ranks; above 16 ranks uses a rolled modulo-free loop so register usage stays O(1).
+template <int kNumRanks, typename func_t>
+__device__ __forceinline__ void for_each_rotated_peer(const int& rank_idx, const func_t& func) {
+    if constexpr (kNumRanks <= 16) {
+        #pragma unroll
+        for (int step = 1; step < kNumRanks; ++ step)
+            func((rank_idx + step) % kNumRanks);
+    } else {
+        int peer = rank_idx + 1;
+        if (peer == kNumRanks)
+            peer = 0;
+        #pragma unroll 1
+        for (int step = 1; step < kNumRanks; ++ step) {
+            func(peer);
+            if (++ peer == kNumRanks)
+                peer = 0;
+        }
+    }
+}
+
 // Reduces `num_vecs` lane-linear float4 vectors starting at byte `offset` as warp `warp_idx` of `kNumWarps`
 template <int kNumRanks, int kNumWarps, bool kWithScale, typename vec_st_func_t>
 __device__ __forceinline__ void lsa_reduce_vecs(int8_t* const* lsa_buffers, const int& rank_idx,
@@ -281,9 +227,9 @@ __device__ __forceinline__ void lsa_reduce_vecs(int8_t* const* lsa_buffers, cons
     for (int i = warp_idx * 32 + lane_idx; i < num_vecs; i += kNumWarps * 32) {
         const auto vec_offset = offset + i * static_cast<int64_t>(sizeof(float4));
         auto value = __ldcg(reinterpret_cast<const float4*>(lsa_buffers[rank_idx] + vec_offset));
-        #pragma unroll
-        for (int j = 1; j < kNumRanks; ++ j)
-            value = ptx::fadd4(value, ld_volatile_f32x4(lsa_buffers[(rank_idx + j) % kNumRanks] + vec_offset));
+        for_each_rotated_peer<kNumRanks>(rank_idx, [&](const int& peer) {
+            value = ptx::fadd4(value, ld_volatile_f32x4(lsa_buffers[peer] + vec_offset));
+        });
         if constexpr (kWithScale)
             value = ptx::fmul4(value, scale);
         vec_st_func(vec_offset, value);
@@ -478,12 +424,11 @@ __device__ __forceinline__ void lsa_broadcast(const int8_t* src, int8_t* const* 
         for (int i = lane_idx * static_cast<int>(sizeof(int4)); i < num_head_bytes; i += 32 * static_cast<int>(sizeof(int4))) {
             const auto value = __ldcg(reinterpret_cast<const int4*>(src + i));
             const auto* u = reinterpret_cast<const uint64_t*>(&value);
-            #pragma unroll
-            for (int step = 1; step < kNumRanks; ++ step) {
-                auto* dst = reinterpret_cast<uint64_t*>(lsa_buffers[(rank_idx + step) % kNumRanks] + offset + i);
+            for_each_rotated_peer<kNumRanks>(rank_idx, [&](const int& peer) {
+                auto* dst = reinterpret_cast<uint64_t*>(lsa_buffers[peer] + offset + i);
                 ptx::st_relaxed_sys(dst, u[0]);
                 ptx::st_relaxed_sys(dst + 1, u[1]);
-            }
+            });
             if constexpr (not kSkipSelf)
                 __stcg(reinterpret_cast<int4*>(lsa_buffers[rank_idx] + offset + i), value);
         }
@@ -502,13 +447,12 @@ __device__ __forceinline__ void lsa_broadcast(const int8_t* src, int8_t* const* 
         for (int u = 0; u < kUnroll; ++ u)
             ptx::bulk_load_cg(regs[u], body_src + processed + u * kNumBulkBytes);
 
-        #pragma unroll
-        for (int step = 1; step < kNumRanks; ++ step) {
-            auto* peer_dst = lsa_buffers[(rank_idx + step) % kNumRanks] + body_offset + processed;
+        for_each_rotated_peer<kNumRanks>(rank_idx, [&](const int& peer) {
+            auto* peer_dst = lsa_buffers[peer] + body_offset + processed;
             #pragma unroll
             for (int u = 0; u < kUnroll; ++ u)
                 lsa_bulk_store_remote(peer_dst + u * kNumBulkBytes, regs[u]);
-        }
+        });
         if constexpr (not kSkipSelf) {
             auto* self_dst = lsa_buffers[rank_idx] + body_offset + processed;
             #pragma unroll
@@ -520,9 +464,9 @@ __device__ __forceinline__ void lsa_broadcast(const int8_t* src, int8_t* const* 
     for (; processed + kNumBulkBytes <= body_bytes; processed += kNumBulkBytes) {
         uint4 reg;
         ptx::bulk_load_cg(reg, body_src + processed);
-        #pragma unroll
-        for (int step = 1; step < kNumRanks; ++ step)
-            lsa_bulk_store_remote(lsa_buffers[(rank_idx + step) % kNumRanks] + body_offset + processed, reg);
+        for_each_rotated_peer<kNumRanks>(rank_idx, [&](const int& peer) {
+            lsa_bulk_store_remote(lsa_buffers[peer] + body_offset + processed, reg);
+        });
         if constexpr (not kSkipSelf)
             lsa_bulk_store_local(lsa_buffers[rank_idx] + body_offset + processed, reg);
     }
@@ -531,12 +475,11 @@ __device__ __forceinline__ void lsa_broadcast(const int8_t* src, int8_t* const* 
         for (int i = processed + lane_idx * static_cast<int>(sizeof(int4)); i < body_bytes; i += 32 * static_cast<int>(sizeof(int4))) {
             const auto value = __ldcg(reinterpret_cast<const int4*>(body_src + i));
             const auto* u = reinterpret_cast<const uint64_t*>(&value);
-            #pragma unroll
-            for (int step = 1; step < kNumRanks; ++ step) {
-                auto* dst = reinterpret_cast<uint64_t*>(lsa_buffers[(rank_idx + step) % kNumRanks] + body_offset + i);
+            for_each_rotated_peer<kNumRanks>(rank_idx, [&](const int& peer) {
+                auto* dst = reinterpret_cast<uint64_t*>(lsa_buffers[peer] + body_offset + i);
                 ptx::st_relaxed_sys(dst, u[0]);
                 ptx::st_relaxed_sys(dst + 1, u[1]);
-            }
+            });
             if constexpr (not kSkipSelf)
                 __stcg(reinterpret_cast<int4*>(lsa_buffers[rank_idx] + body_offset + i), value);
         }
@@ -608,9 +551,8 @@ __device__ __forceinline__ void reduce_local_all_peers(void* dst_ptr, const void
         #pragma unroll
         for (int u = 0; u < kUnroll; ++ u)
             ptx::bulk_load_cg(acc[u], local_src + processed + u * kNumBulkBytes);
-        #pragma unroll
-        for (int step = 1; step < kNumRDMARanks; ++ step) {
-            const auto* peer = static_cast<const int8_t*>(get_peer_ptr((rdma_rank_idx + step) % kNumRDMARanks));
+        for_each_rotated_peer<kNumRDMARanks>(rdma_rank_idx, [&](const int& peer_rank) {
+            const auto* peer = static_cast<const int8_t*>(get_peer_ptr(peer_rank));
             uint4 peer_val[kUnroll];
             #pragma unroll
             for (int u = 0; u < kUnroll; ++ u)
@@ -618,7 +560,7 @@ __device__ __forceinline__ void reduce_local_all_peers(void* dst_ptr, const void
             #pragma unroll
             for (int u = 0; u < kUnroll; ++ u)
                 acc[u] = add_f32x4(acc[u], peer_val[u]);
-        }
+        });
         #pragma unroll
         for (int u = 0; u < kUnroll; ++ u)
             lsa_bulk_store_local(dst + processed + u * kNumBulkBytes, acc[u]);
@@ -626,22 +568,20 @@ __device__ __forceinline__ void reduce_local_all_peers(void* dst_ptr, const void
     for (; processed + kNumBulkBytes <= num_bytes; processed += kNumBulkBytes) {
         uint4 acc;
         ptx::bulk_load_cg(acc, local_src + processed);
-        #pragma unroll
-        for (int step = 1; step < kNumRDMARanks; ++ step) {
-            const auto* peer = static_cast<const int8_t*>(get_peer_ptr((rdma_rank_idx + step) % kNumRDMARanks));
+        for_each_rotated_peer<kNumRDMARanks>(rdma_rank_idx, [&](const int& peer_rank) {
+            const auto* peer = static_cast<const int8_t*>(get_peer_ptr(peer_rank));
             uint4 peer_val;
             ptx::bulk_load_cg(peer_val, peer + processed);
             acc = add_f32x4(acc, peer_val);
-        }
+        });
         lsa_bulk_store_local(dst + processed, acc);
     }
     for (int i = processed + lane_idx * static_cast<int>(sizeof(float4)); i < num_bytes; i += 32 * sizeof(float4)) {
         auto acc = __ldcg(reinterpret_cast<const float4*>(local_src + i));
-        #pragma unroll
-        for (int step = 1; step < kNumRDMARanks; ++ step) {
-            const auto* peer = static_cast<const int8_t*>(get_peer_ptr((rdma_rank_idx + step) % kNumRDMARanks));
+        for_each_rotated_peer<kNumRDMARanks>(rdma_rank_idx, [&](const int& peer_rank) {
+            const auto* peer = static_cast<const int8_t*>(get_peer_ptr(peer_rank));
             acc = ptx::fadd4(acc, __ldcg(reinterpret_cast<const float4*>(peer + i)));
-        }
+        });
         __stcg(reinterpret_cast<float4*>(dst + i), acc);
     }
     __syncwarp();

@@ -198,13 +198,9 @@ static void __instantiate_kernel() {{
             buckets
         );
 
-        // LSA peers' buffers
-        std::vector<void*> lsa_buffers;
-        lsa_buffers.reserve(context.num_nvl_ranks - 1);
-        for (int rank_offset = 1; rank_offset < context.num_nvl_ranks; ++ rank_offset) {
-            const int peer_rank_idx = (context.nvl_rank_idx + rank_offset) % context.num_nvl_ranks;
-            lsa_buffers.push_back(context.get_sym_ptr(context.buffer, peer_rank_idx));
-        }
+        // Reuse cached LSA peers' symmetric buffers from `copy_engine`
+        EP_HOST_ASSERT(copy_engine != nullptr and copy_engine->get_peer_buffers().size() == context.num_nvl_ranks - 1);
+        const auto& lsa_buffers = copy_engine->get_peer_buffers();
 
         driver::CopyBatch copies;
         const auto push_to_nvl_peers = [&](const int64_t& src_offset, const size_t& num_bytes) {
@@ -218,8 +214,7 @@ static void __instantiate_kernel() {{
         const auto flush_pushes = [&](const int num_items, const int64_t wave_shard_bytes) {
             if (copies.sizes.empty())
                 return;
-            const bool parallel = copy_engine != nullptr and
-                copy_engine->use_parallel(num_items, wave_shard_bytes, nvl_bandwidth, false);
+            const bool parallel = copy_engine->use_parallel(num_items, wave_shard_bytes, nvl_bandwidth, false);
             if (parallel)
                 copy_engine->push_parallel(stream, copies, num_items);
             else

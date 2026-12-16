@@ -234,13 +234,13 @@ class BucketBuffer(BufferBase):
             explicitly_destroy)
         self.contexts = self.runtime.contexts
         self.storage = self.runtime.storage
+        self._theoretical_num_sms_cache: dict[Tuple[str, int], int] = {}
 
         # Materialize
         if allocation_plan is not None:
             allocation_plan.materialize(self.storage)
 
-    def get_theoretical_num_sms(self, op: str, group: Optional[dist.ProcessGroup] = None) -> int:
-        context_idx = self.get_context_idx(group)
+    def _compute_theoretical_num_sms(self, op: str, context_idx: int) -> int:
         context = self.contexts[context_idx]
         num_rdma_ranks, num_nvl_ranks = context.get_physical_domain_size()
         max_sms = torch.cuda.get_device_properties(self.storage.device).multi_processor_count
@@ -301,6 +301,16 @@ class BucketBuffer(BufferBase):
             return 0
 
         raise NotImplementedError
+
+    def get_theoretical_num_sms(self, op: str, group: Optional[dist.ProcessGroup] = None) -> int:
+        context_idx = self.get_context_idx(group)
+        cache_key = (op, context_idx)
+        cached = self._theoretical_num_sms_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        num_sms = self._compute_theoretical_num_sms(op, context_idx)
+        self._theoretical_num_sms_cache[cache_key] = num_sms
+        return num_sms
 
     def get_context_idx(self, group: Optional[dist.ProcessGroup]):
         assert len(self.groups) == 1 or group is not None, '`group` is required when the buffer has multiple groups'

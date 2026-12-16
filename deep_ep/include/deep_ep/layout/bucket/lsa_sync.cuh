@@ -4,14 +4,9 @@
 
 #include <deep_ep/common/compiled.cuh>
 #include <deep_ep/common/exception.cuh>
+#include <deep_ep/layout/common/barrier.cuh>
 
 namespace deep_ep::layout {
-
-// Per-CTA persistent 2-phase LSA barrier slot (cache-line aligned, O(1) in rank count).
-struct alignas(kNumRDMAAlignmentBytes) LsaBlockBarrierSlot {
-    uint64_t counter;
-    int signals[2];
-};
 
 // Per-channel persistent LSA ring synchronization state (cache-line aligned).
 // `tail` is updated remotely by prev_rank, `head` is updated remotely by next_rank,
