@@ -106,7 +106,7 @@
       "reviewers": [
         {"login": "Aliyouzhu", "id": 341354203},
         {"login": "ctt284373", "id": 340404662},
-        {"login": "lixianghan", "id": 34477619},
+        {"login": "honganlxh", "id": 335730053},
         {"login": "xiangzhixyc", "id": 341355176}
       ]
     },
@@ -123,7 +123,7 @@
         "tests/legacy/test_low_latency.py",
         "tests/test_low_latency.py"
       ],
-      "maintainer": {"login": "lixianghan", "id": 34477619},
+      "maintainer": {"login": "honganlxh", "id": 335730053},
       "reviewers": [
         {"login": "Aliyouzhu", "id": 341354203},
         {"login": "whale494255", "id": 340521072}
