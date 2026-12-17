@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340521072,
+    "base_ref": "main",
+    "head_sha": "ebbf9aa4021f61733aa27c49e5e18555b65143bb",
+    "input_fingerprint": "545cb590c230da119e3f70421d51ef173f6d4d6681ba98ae7d608d54423dc497",
+    "omitted_patches": [],
+    "pr_number": 33,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-intranode"
+      ],
+      "reason": "Primary scope is Legacy intranode behavior: `deep_ep/buffers/legacy.py` adds auto-detection/promotion to multi-node Fabric intranode and reconciles Config-derived NVL/RDMA hints, while `csrc/legacy/config.hpp` adds intranode-aware NVL sizing/history recomputation and `csrc/legacy/buffer.hpp` updates intranode dispatch/combine buffer-footprint checks (64-bit safety at up to 64 ranks) plus Python bindings used by this path. `csrc/utils/shared_memory.hpp` adds `FabricProbe` and Fabric-handle lifecycle fixes specifically enabling/serving that intranode reachability probe contract; README edits document the same intranode feature."
+    },
+    "run_number": 88
+  },
+  "pending_run_id": 50018197390,
+  "reviewers": {
+    "v1-intranode": 340404662
+  }
+}
