@@ -89,3 +89,19 @@ a time, including `groups_sha256`, without rewriting any completed Case. The
 final NAS job reconciles exactly the selected IDs, order, counts, and all-node
 results for every group and writes `deepep-daily-reconciliation.json` at the
 attempt root. GitHub Actions does not publish these files to ES.
+
+## Test wheel publication
+
+Daily and Checkin build and test with the Ubuntu 24.04 / Python 3.12 image
+`pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2`. After the wheel import
+smoke passes, the `main` and `ci/deepep-daily` workflows send the original
+Actions wheel ZIP to the same Artifactory uploader as PCCL and set its package
+properties (`package_name=deepep`, `package_edition=test`). Checkin dispatches
+that check out a PR head do not publish. Hardware tests and NAS/ES results
+remain independent of package publication.
+
+The `extra_info` comment records the exact source and dependency versions:
+`deepep-<branch>-<sha7>@sail-<sdk>-<build-hash>@pccl-<version>@sailshmem-<version>`.
+The SDK identity comes from the build image's `PPU_SDK/release.yaml`; runtime
+versions are the packages selected and hash-verified by that run. The package
+URL contains the run and attempt to distinguish independent builds and retries.
