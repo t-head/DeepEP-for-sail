@@ -57,7 +57,7 @@ def find_pkg_root(name: str, lib_name: Optional[str] = None, optional: bool = Fa
     # NOTES: an env var set to the empty string counts as unset. A stale `export
     # PCCL_HOME=` would otherwise short-circuit the search and hand back '', which
     # then fails much later as a confusing "not a directory" error.
-    for env_name in (f'EP_{upper}_ROOT_DIR', f'{upper}_DIR', f'{upper}_HOME'):
+    for env_name in (f'EP_{upper}_ROOT_DIR', f'{upper}_DIR', f'{upper}_HOME', f'{upper}_PATH'):
         if os.environ.get(env_name):
             return os.environ[env_name]
 
@@ -97,8 +97,8 @@ def find_pccl_root(optional: bool = False):
     """
     Find the PCCL installation root directory, cached.
 
-    Honours `EP_PCCL_ROOT_DIR`, `PCCL_DIR` and `PCCL_HOME` before falling back to
-    locating `libpccl.so` through installed package metadata.
+    Reads EP_PCCL_ROOT_DIR, PCCL_DIR, PCCL_HOME, and PCCL_PATH in order.
+    PCCL_PATH covers the native wjy image layout, then searches installed packages for libpccl.so.
 
     Arguments:
         optional: if `False`, raises an assertion error when PCCL is not found.

@@ -1,0 +1,25 @@
+#pragma once
+
+namespace deep_ep::backend {
+
+// PPU provides no multimem. The bucket kernels reduce scale-up shards in registers from
+// bulk peer loads (impls/bucket/lsa_reduce.cuh) and exchange scale-out chunks over GIN.
+inline constexpr bool kHasNativeMultimem = false;
+
+// These gaps are verified against the current PCCL 2.2 headers.
+// Upgrading PCCL requires syncing Context, window registration, and the device
+// protocol, not just flipping these constants. The current implementation does
+// not depend on the missing interfaces.
+inline constexpr bool kHasRuntimeDeviceCommABI = false; // POD passed by value; compile-time and runtime versions must match.
+inline constexpr bool kHasTimedGinWaitSignal = false;   // readSignal(acquire) + clock64 timeout polling.
+inline constexpr bool kHasThreadGinSharing = false;     // Single-CTA Engram wait uses CTA sharing.
+inline constexpr bool kHasWeakStrongVASignals = false;  // Ordered VA signal fused into GIN put_with_progress.
+
+// HGCC accepts cvt.rs syntax, but the current PPU probe entry is
+// emitted as a printf/trap stub. The BF16 RDMA path uses PTX integer-carry
+// rounding and preserves random half-words, content hash, and wire BF16;
+// NaN uses canonical NaN. Compile validation does not imply bitwise comparison
+// against the device instruction.
+inline constexpr bool kHasNativeStochasticBF16 = false;
+
+}  // namespace deep_ep::backend

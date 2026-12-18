@@ -2,6 +2,7 @@
 
 #include <hggc.h>
 #include <dlfcn.h>
+#include <utility>
 
 #include <deep_ep/common/exception.cuh>
 
@@ -9,11 +10,11 @@ namespace deep_ep {
 
 // Lazy loading all driver symbols
 static void* get_driver_handle() {
-    static void* handle = nullptr;
-    if (handle == nullptr) {
-        handle = dlopen("libhg_wrapper.so", RTLD_LAZY | RTLD_LOCAL);
-        EP_HOST_ASSERT(handle != nullptr and "Failed to load HGGC driver `libhg_wrapper.so`");
-    }
+    static void* const handle = []() {
+        void* library = dlopen("libhg_wrapper.so", RTLD_LAZY | RTLD_LOCAL);
+        EP_HOST_ASSERT(library != nullptr and "Failed to load HGGC driver `libhg_wrapper.so`");
+        return library;
+    }();
     return handle;
 }
 
@@ -22,14 +23,16 @@ static void* get_driver_handle() {
 template <typename... Args> \
 static auto lazy_##name(Args&&... args) -> decltype(name(args...)) { \
     using FuncType = decltype(&name); \
-    static FuncType func = nullptr; \
-    if (func == nullptr) { \
-        func = reinterpret_cast<FuncType>(dlsym(get_driver_handle(), #name)); \
-        EP_HOST_ASSERT(func != nullptr and "Failed to load HGGC driver API"); \
-    } \
+    static const FuncType func = []() { \
+        const auto symbol = reinterpret_cast<FuncType>(dlsym(get_driver_handle(), #name)); \
+        EP_HOST_ASSERT(symbol != nullptr and "Failed to load HGGC driver API"); \
+        return symbol; \
+    }(); \
     return func(std::forward<decltype(args)>(args)...); \
 }
 
+DECL_LAZY_HGGC_DRIVER_FUNCTION(hgDeviceGet);
+DECL_LAZY_HGGC_DRIVER_FUNCTION(hgDeviceGetAttribute);
 DECL_LAZY_HGGC_DRIVER_FUNCTION(hgGetErrorName);
 DECL_LAZY_HGGC_DRIVER_FUNCTION(hgGetErrorString);
 DECL_LAZY_HGGC_DRIVER_FUNCTION(hgFuncSetAttribute);

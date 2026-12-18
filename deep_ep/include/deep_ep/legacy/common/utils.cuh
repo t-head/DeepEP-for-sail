@@ -2,6 +2,7 @@
 
 #include "deep_ep/common/exception.cuh"
 #include "deep_ep/legacy/common/configs.cuh"  // WARP_SIZE / HALF_WARP_SIZE live here now
+#include "deep_ep/common/cooperative_groups.cuh"
 #include "hgtx3.hpp"
 
 #define UNROLLED_WARP_COPY(UNROLL_FACTOR, LANE_ID, N, DST, SRC, LD_FUNC, ST_FUNC) \

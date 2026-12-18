@@ -85,8 +85,8 @@ public:
         return true;
     }
 
-    ~KernelRuntime() noexcept(false) {
-        unload_library(library);
+    ~KernelRuntime() noexcept {
+        best_effort_cleanup("JIT library unload", [&] { unload_library(library); });
     }
 };
 
