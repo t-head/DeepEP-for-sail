@@ -5,10 +5,10 @@ independent workflows. Daily uses the same SAIL (Ubuntu 24.04 / Python 3.12)
 wheel recipe, public PCCL and sailSHMEM packages, and wheel import smoke.
 It builds and consumes artifacts in its own run, with no checkin dependency.
 
-The workflow is scheduled every day at 19:00 Beijing time (11:00 UTC).
-Friday uses `full` (904 cases); all other days, including weekends, use
-`daily` (634 cases). GitHub runs scheduled workflows from the default
-branch. Manually run **DeepEP Daily** with
+At 19:00 Beijing time (11:00 UTC), the workflow runs `daily` (634 cases)
+Monday through Friday and `full` (904 cases) on Saturday. Sunday has no
+scheduled run. GitHub runs scheduled workflows from the default branch.
+Manually run **DeepEP Daily** with
 `profile` set to `daily`, `full`, or `smoke` (one source case per CSV plan, 16 total).
 Before the workflow is on the default branch, pushes touching Daily files on
 `ci/deepep-daily` or a `ci/deepep-daily-*` branch run `smoke`. To explicitly

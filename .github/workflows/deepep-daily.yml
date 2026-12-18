@@ -3,9 +3,9 @@ run-name: DeepEP Daily · ${{ github.ref_name }} · ${{ inputs.profile || (githu
 
 on:
   schedule:
-    # Every day at 19:00 Beijing time (11:00 UTC). Friday uses the full plan.
-    - cron: '0 11 * * 0-4,6'
-    - cron: '0 11 * * 5'
+    # 19:00 Beijing time (11:00 UTC): weekdays use daily; Saturday uses full.
+    - cron: '0 11 * * 1-5'
+    - cron: '0 11 * * 6'
   workflow_dispatch:
     inputs:
       profile:
@@ -63,8 +63,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$EVENT_SCHEDULE" in
-            '0 11 * * 0-4,6') PROFILE=daily ;;
-            '0 11 * * 5') PROFILE=full ;;
+            '0 11 * * 1-5') PROFILE=daily ;;
+            '0 11 * * 6') PROFILE=full ;;
           esac
           echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
