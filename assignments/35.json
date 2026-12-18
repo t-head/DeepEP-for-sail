@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 326374054,
+    "base_ref": "main",
+    "head_sha": "acf9791714dee124a3aad1a41f8ef5c88b7e0807",
+    "input_fingerprint": "a958a7eb4b5d25672c75f72d8e8911af1165aae85601486d32af67fea622d493",
+    "omitted_patches": [],
+    "pr_number": 35,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "eic"
+      ],
+      "reason": "`deep_ep/include/deep_ep/legacy/common/ibgda_eic_device.cuh` changes EIC-specific WQE posting/routing protocol: `ll_dispatch_put_flags` now always marks dispatch traffic, new `select_ll_paths` programs EIC SE path-disable bits and round-robin, `write_put`/`write_write_imm` add dispatch/path-aware SQE encoding, and `notify` selects path PE from LL sentinel values (`-1` empty, `<-1` nonempty dispatch). This is provider-level queue/request publication and path-selection behavior, so `eic` is the primary owner."
+    },
+    "run_number": 89
+  },
+  "pending_run_id": 50222311701,
+  "reviewers": {
+    "eic": 341353320
+  }
+}
