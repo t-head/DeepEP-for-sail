@@ -36,6 +36,7 @@ dispatch_impl(
     int* psum_num_recv_tokens_per_scaleup_rank,
     int* psum_num_recv_tokens_per_expert,
     int* dst_buffer_slot_idx,
+    const bool retain_ce_offsets,
     const int num_tokens,
     const int sf_token_stride, const int sf_hidden_stride,
     const pcclDevComm_t pccl_dev_comm, const pcclWindow_t pccl_window, void* buffer,
@@ -146,14 +147,46 @@ dispatch_impl(
             }
             ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
 
-            // TODO: for further optimization, we can fuse rank and expert counters
-            // Issue scaleup rank count writes to peers
-            for (int i = thread_idx; i < kNumRanks; i += kNumNotifyThreads) {
-                // Rank counters
-                const auto dst_rank_counter =
-                    workspace_layout.get_scaleup_rank_count_ptr<false>() + rank_idx;
-                gin.put_value<team_t>(dst_rank_counter, static_cast<int64_t>(rank_count[i]), i,
-                                      pcclGinOptFlagsAggregateRequests);
+            // A token returns at most one result from each distinct expert rank.
+            // Keep the outgoing counts' prefix before incoming counts replace
+            // this shared-memory array. The same prefix defines this rank's
+            // tightly packed CE receive segments and each producer's destination.
+            constexpr bool kCanRetainCEOffsets = kIsScaleupNVLink and kDoCPUSync and
+                static_cast<int64_t>(kNumRanks < kNumTopk ? kNumRanks : kNumTopk) *
+                    kNumMaxTokensPerRank <= 0x7fffffff;
+            if (kCanRetainCEOffsets and retain_ce_offsets) {
+                if (warp_idx == 0) {
+                    int prefix = 0;
+                    #pragma unroll
+                    for (int base = 0; base < kNumRanks; base += 32) {
+                        const int peer = base + lane_idx;
+                        const int count = peer < kNumRanks ? math::encode_decode_positive(rank_count[peer]) : 0;
+                        const int inclusive = ptx::warp_inclusive_sum(count, lane_idx);
+                        const int offset = prefix + inclusive - count;
+                        if (peer < kNumRanks) {
+                            // Save the end of this segment in the existing CPU
+                            // notification area. Encode zero-sized prefixes too.
+                            host_workspace_layout.get_scaleup_rank_count_ptr<true>()[peer] =
+                                math::encode_decode_positive(static_cast<int64_t>(prefix + inclusive));
+                            // Preserve the low signed count and use the high
+                            // word for a nonnegative int32 destination row.
+                            // An ordinary sign-extended count has high word -1.
+                            const uint64_t packed = static_cast<uint32_t>(rank_count[peer]) |
+                                (static_cast<uint64_t>(offset) << 32);
+                            gin.put_value<team_t>(workspace_layout.get_scaleup_rank_count_ptr<false>() + rank_idx,
+                                                  static_cast<int64_t>(packed), peer,
+                                                  pcclGinOptFlagsAggregateRequests);
+                        }
+                        prefix += ptx::exchange(inclusive, 31);
+                    }
+                }
+            } else {
+                // Keep the original parallel notification for SM dispatch.
+                for (int i = thread_idx; i < kNumRanks; i += kNumNotifyThreads) {
+                    const auto dst_rank_counter = workspace_layout.get_scaleup_rank_count_ptr<false>() + rank_idx;
+                    gin.put_value<team_t>(dst_rank_counter, static_cast<int64_t>(rank_count[i]), i,
+                                          pcclGinOptFlagsAggregateRequests);
+                }
             }
             __syncwarp();
 
@@ -184,12 +217,17 @@ dispatch_impl(
             for (int i = thread_idx; i < kNumRanks + kNumExperts; i += kNumNotifyThreads) {
                 comm::timeout_while<kNumTimeoutCycles>([=](const bool& is_last_check) {
                     // NOTES: the global memory type has 64 bits
-                    const auto count = static_cast<int>(
-                        ptx::ld_volatile<int64_t>(workspace_layout.get_scaleup_rank_expert_count_ptr<false>() + i));
+                    const auto raw_count =
+                        ptx::ld_volatile<int64_t>(workspace_layout.get_scaleup_rank_expert_count_ptr<false>() + i);
+                    const auto count = static_cast<int>(raw_count);
                     const auto decoded = math::encode_decode_positive(count);
                     if (math::is_decoded_positive_ready(decoded)) {
                         workspace_layout.get_scaleup_rank_expert_count_ptr<false>()[i] = 0;
                         rank_expert_count[i] = decoded;
+                        if constexpr (kIsScaleupNVLink and kDoCPUSync) {
+                            if (retain_ce_offsets and i < kNumRanks)
+                                host_workspace_layout.get_scaleup_rank_count_ptr<false>()[i] = raw_count;
+                        }
                         return true;
                     }
 
@@ -217,8 +255,10 @@ dispatch_impl(
             // Write host workspace
             if constexpr (kDoCPUSync) {
                 for (int i = thread_idx; i < kNumRanks + kNumExpertsPerRank; i += kNumNotifyThreads) {
-                    host_workspace_layout.get_scaleup_rank_expert_count_ptr<false>()[i] =
-                        math::encode_decode_positive(rank_expert_count[i]);
+                    // Only CE rank counts were published above with their offsets.
+                    if (not retain_ce_offsets or i >= kNumRanks)
+                        host_workspace_layout.get_scaleup_rank_expert_count_ptr<false>()[i] =
+                            math::encode_decode_positive(rank_expert_count[i]);
                 }
                 __syncwarp();
             }

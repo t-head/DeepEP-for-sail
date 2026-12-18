@@ -81,7 +81,9 @@ def fold_expanded(expanded: Union[Tuple[torch.Tensor], torch.Tensor],
 
 
 # noinspection PyUnboundLocalVariable,PyShadowingNames
-def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespace):
+def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespace, *,
+                          combine_suite=None, fp8_only=False):
+    """Reuse the EP inputs and PCCL checks for optional standalone combine tests."""
     # Settings
     num_scaleout_ranks, num_scaleup_ranks = buffer.get_logical_domain_size()
     num_max_tokens_per_rank, num_tokens, hidden = args.num_tokens, max(1, args.num_tokens - dist.get_rank()), args.hidden
@@ -109,6 +111,8 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
     dist_print('Running all test cases:', once_in_node=True)
     for (do_handle_copy, expert_alignment, use_fp8_dispatch, num_bias,
          with_previous_event, async_with_compute_stream, allocate_on_comm_stream) in enumerate_ep_modes():
+        if fp8_only and not use_fp8_dispatch:
+            continue
         dist_print(f' > Testing with '
                    f'{do_handle_copy=}, {expert_alignment=}, {use_fp8_dispatch=}, {num_bias=}, '
                    f'{with_previous_event=}, {async_with_compute_stream=}, {allocate_on_comm_stream=} ...',
@@ -247,6 +251,8 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
             async_with_compute_stream=async_with_compute_stream,
             allocate_on_comm_stream=allocate_on_comm_stream,
         )
+        if combine_suite is not None:
+            combine_suite.check_routes(combine_args)
         combined_x, combined_topk_weights, combine_event = \
             launch(buffer, 'combine', with_previous_event, async_with_compute_stream, combine_args)
 
@@ -372,15 +378,24 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                     num_scaleout_tokens = 0
                 return num_scaleout_tokens * num_bytes_per_combine_token, num_scaleup_tokens * num_bytes_per_combine_token, num_reduction_read_tokens * num_bytes_per_combine_token
 
-            num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(False)
-            t, copy_t = bench_kineto(lambda: buffer.combine(**combine_args),
-                                    kernel_names=('combine_impl', 'combine_reduce_epilogue_impl'),
-                                    barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('combine'))
-            dist_print(f'   @ EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
-                    f'combine: '
-                    f'{num_scaleout_bytes / t / 1e9:.0f} GB/s (SO), '
-                    f'{num_scaleup_bytes / t / 1e9:.0f} GB/s (SU), {t * 1e6:.3f} us, {num_scaleup_bytes:.0f} bytes | '
-                    f'reduce: {(num_bias_bytes + num_reduction_read_bytes + num_reduction_write_bytes) / copy_t / 1e9:.0f} GB/s, {copy_t * 1e6:.3f} us')
+            if (getattr(buffer, '_copy_engine_auto_enabled', False) and
+                    buffer._resolve_combine_copy_engine(input_for_combine, handle, recv_topk_weights)):
+                # DMA is absent from these kernel-only figures.
+                reduce_t = bench_kineto(lambda: buffer.combine(**combine_args),
+                    kernel_names='combine_reduce_epilogue_impl',
+                    barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('combine'))
+                dist_print(f'   CE EP: {buffer.rank_idx:3}/{buffer.num_ranks} | weighted combine: '
+                           f'reduce: {reduce_t * 1e6:.3f} us (kernel only; CE copies excluded)')
+            else:
+                num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(False)
+                t, copy_t = bench_kineto(lambda: buffer.combine(**combine_args),
+                                        kernel_names=('combine_impl', 'combine_reduce_epilogue_impl'),
+                                        barrier_comm_profiling=True, barrier=buffer.barrier, trace_path=get_trace_path('combine'))
+                dist_print(f'   @ EP: {buffer.rank_idx:3}/{buffer.num_ranks} | '
+                        f'combine: '
+                        f'{num_scaleout_bytes / t / 1e9:.0f} GB/s (SO), '
+                        f'{num_scaleup_bytes / t / 1e9:.0f} GB/s (SU), {t * 1e6:.3f} us, {num_scaleup_bytes:.0f} bytes | '
+                        f'reduce: {(num_bias_bytes + num_reduction_read_bytes + num_reduction_write_bytes) / copy_t / 1e9:.0f} GB/s, {copy_t * 1e6:.3f} us')
 
             # Test reduced combine performance
             num_scaleout_bytes, num_scaleup_bytes, num_reduction_read_bytes = get_combine_bytes(True)
@@ -393,6 +408,9 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                     f'{num_scaleup_bytes / t / 1e9:.0f} GB/s (SU), {t * 1e6:.3f} us, {num_scaleup_bytes:.0f} bytes | '
                     f'reduce: {(num_bias_bytes + num_reduction_read_bytes + num_reduction_write_bytes) / copy_t / 1e9:.0f} GB/s, {copy_t * 1e6:.3f} us')
             dist_print(once_in_node=True)
+
+        if combine_suite is not None:
+            combine_suite.run(combine_args, reduced_combine_args, combined_x, use_fp8_dispatch, with_previous_event)
 
         # Checks
         # NOTES: we do checks after the performance tests, as we may modify some tensors
@@ -540,6 +558,9 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
                 del recv_x_twice, recv_topk_idx_twice, recv_topk_weights_twice
                 del handle_twice, dispatch_event_twice
 
+        if combine_suite is not None:
+            combine_suite.finish_mode(use_fp8_dispatch, allocate_on_comm_stream)
+
         # Break on the first test case
         if args.test_first_only:
             break
@@ -548,7 +569,8 @@ def test_dispatch_combine(buffer: deep_ep.ElasticBuffer, args: argparse.Namespac
 
 # noinspection PyUnboundLocalVariable,PyShadowingNames
 @torch.inference_mode()
-def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
+def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace, *,
+              run_case=test_dispatch_combine, **buffer_options):
     rank_idx, num_ranks, group = init_dist(local_rank, num_local_ranks, seed=args.seed)
     def construct_elastic_buffer():
         return deep_ep.ElasticBuffer(group,
@@ -561,7 +583,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                                      num_allocated_qps=max(args.num_allocated_qps, args.num_qps),
                                      explicitly_destroy=True,
                                      num_gpu_timeout_secs=args.num_gpu_timeout_secs,
-                                     num_cpu_timeout_secs=args.num_cpu_timeout_secs)
+                                     num_cpu_timeout_secs=args.num_cpu_timeout_secs,
+                                     **buffer_options)
 
     buffer = None
     try:
@@ -574,7 +597,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                        once_in_node=True)
 
         # Test MoE kernels
-        test_dispatch_combine(buffer, args)
+        run_case(buffer, args)
 
         # Pressure tests
         for seed in range(int(1e9) if args.do_pressure_test else 0):
@@ -586,7 +609,7 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             assert not args.skip_check
             dist_print(f'Testing with {seed=} ...', once_in_node=True)
             init_seed(seed)
-            test_dispatch_combine(buffer, args)
+            run_case(buffer, args)
     finally:
         try:
             if buffer is not None and buffer.runtime is not None:
@@ -595,8 +618,8 @@ def test_loop(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             dist.destroy_process_group()
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Test elastic EP kernels')
+def make_parser(description='Test elastic EP kernels'):
+    parser = argparse.ArgumentParser(description=description)
 
     # Resource settings
     parser.add_argument('--num-processes', type=int, default=8, help='Number of processes to spawn (default: 8)')
@@ -632,12 +655,18 @@ if __name__ == '__main__':
     parser.add_argument('--masked-ratio', type=float, default=0.0, help='Mask some expert selections')
     parser.add_argument('--dump-profile-traces', type=str, default='', help='Dump profiling trace JSONs')
     parser.add_argument('--ignore-local-traffic', action='store_true', help='Whether to ignore local traffic during bandwidth calculation')
-    args = parser.parse_args()
+    return parser
 
+
+def run(args, worker=test_loop):
     # Create dump trace directories
     if args.dump_profile_traces:
         os.makedirs(args.dump_profile_traces, exist_ok=True)
 
     # Launch test processes
     num_processes = args.num_processes
-    spawn_with_store(test_loop, args=(num_processes, args), nprocs=num_processes)
+    spawn_with_store(worker, args=(num_processes, args), nprocs=num_processes)
+
+
+if __name__ == '__main__':
+    run(make_parser().parse_args())
