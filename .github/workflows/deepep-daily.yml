@@ -3,8 +3,8 @@ run-name: DeepEP Daily · ${{ github.ref_name }} · ${{ inputs.profile || (githu
 
 on:
   schedule:
-    # 19:00 Beijing time. Friday adds the M890P eight-node plan.
-    - cron: '0 11 * * 1-4'
+    # Every day at 19:00 Beijing time (11:00 UTC). Friday uses the full plan.
+    - cron: '0 11 * * 0-4,6'
     - cron: '0 11 * * 5'
   workflow_dispatch:
     inputs:
@@ -63,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$EVENT_SCHEDULE" in
-            '0 11 * * 1-4') PROFILE=daily ;;
+            '0 11 * * 0-4,6') PROFILE=daily ;;
             '0 11 * * 5') PROFILE=full ;;
           esac
           echo "profile=$PROFILE" >> "$GITHUB_OUTPUT"
