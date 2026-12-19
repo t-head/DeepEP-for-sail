@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstring>
 #include <hggc.h>
+#include <hggc_runtime.h>
 #include <deep_ep/common/exception.cuh>
 
 // #include "lazy_driver.hpp"
@@ -87,6 +89,7 @@ void SharedMemoryAllocator::malloc(void** ptr, size_t size_raw) {
 
         HG_CHECK(hgMemAddressReserve((HGdeviceptr*)ptr, size, granularity, 0, 0));
         HG_CHECK(hgMemMap((HGdeviceptr)*ptr, size, 0, handle, 0));
+        HG_CHECK(hgMemRelease(handle));
         hg_mem_set_access_all(*ptr, size);
     } else {
         HGGC_CHECK(hggcMalloc(ptr, size_raw));
@@ -112,6 +115,7 @@ void SharedMemoryAllocator::get_mem_handle(MemHandle* mem_handle, void* ptr) {
         HG_CHECK(hgMemRetainAllocationHandle(&handle, ptr));
 
         HG_CHECK(hgMemExportToShareableHandle(&mem_handle->inner.hg_mem_fabric_handle, handle, HG_MEM_HANDLE_TYPE_FABRIC, 0));
+        HG_CHECK(hgMemRelease(handle));
     } else {
         HGGC_CHECK(hggcIpcGetMemHandle(&mem_handle->inner.hggc_ipc_mem_handle, ptr));
     }
@@ -126,6 +130,7 @@ void SharedMemoryAllocator::open_mem_handle(void** ptr, MemHandle* mem_handle) {
 
         HG_CHECK(hgMemAddressReserve((HGdeviceptr*)ptr, size, 0, 0, 0));
         HG_CHECK(hgMemMap((HGdeviceptr)*ptr, size, 0, handle, 0));
+        HG_CHECK(hgMemRelease(handle));
         hg_mem_set_access_all(*ptr, size);
     } else {
         HGGC_CHECK(hggcIpcOpenMemHandle(ptr, mem_handle->inner.hggc_ipc_mem_handle, hggcIpcMemLazyEnablePeerAccess));
@@ -139,5 +144,148 @@ void SharedMemoryAllocator::close_mem_handle(void* ptr) {
         HGGC_CHECK(hggcIpcCloseMemHandle(ptr));
     }
 }
+
+// Lightweight RAII probe for verifying cross-node HG_MEM_HANDLE_TYPE_FABRIC
+// reachability without relying on HGML metadata or initializing sailSHMEM.
+class FabricProbe {
+public:
+    FabricProbe() = default;
+    ~FabricProbe() { release(); }
+
+    FabricProbe(const FabricProbe&) = delete;
+    FabricProbe& operator=(const FabricProbe&) = delete;
+
+    bool init() {
+        release();
+        // Ensure the primary HGGC context is active on the current device.
+        (void)hggcFree(nullptr);
+
+        HGdevice device = 0;
+        if (hgCtxGetDevice(&device) != HGGC_SUCCESS)
+            return false;
+
+        int fabric_supported = 0;
+        if (hgDeviceGetAttribute(&fabric_supported,
+                                 HG_DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED,
+                                 device) != HGGC_SUCCESS or not fabric_supported) {
+            return false;
+        }
+
+        HGmemAllocationProp prop = {};
+        prop.type = HG_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
+        prop.requestedHandleTypes = HG_MEM_HANDLE_TYPE_FABRIC;
+        prop.location.id = device;
+
+        size_t granularity = 0;
+        if (hgMemGetAllocationGranularity(&granularity, &prop,
+                                          HG_MEM_ALLOC_GRANULARITY_MINIMUM) != HGGC_SUCCESS or
+            granularity == 0) {
+            return false;
+        }
+
+        HGmemGenericAllocationHandle handle = 0;
+        if (hgMemCreate(&handle, granularity, &prop, 0) != HGGC_SUCCESS)
+            return false;
+
+        HGdeviceptr ptr = 0;
+        if (hgMemAddressReserve(&ptr, granularity, granularity, 0, 0) != HGGC_SUCCESS) {
+            hgMemRelease(handle);
+            return false;
+        }
+        if (hgMemMap(ptr, granularity, 0, handle, 0) != HGGC_SUCCESS) {
+            hgMemAddressFree(ptr, granularity);
+            hgMemRelease(handle);
+            return false;
+        }
+
+        HGmemAccessDesc access_desc = {};
+        access_desc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
+        access_desc.location.id = device;
+        access_desc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        if (hgMemSetAccess(ptr, granularity, &access_desc, 1) != HGGC_SUCCESS) {
+            hgMemUnmap(ptr, granularity);
+            hgMemAddressFree(ptr, granularity);
+            hgMemRelease(handle);
+            return false;
+        }
+
+        HGmemFabricHandle fh = {};
+        if (hgMemExportToShareableHandle(&fh, handle, HG_MEM_HANDLE_TYPE_FABRIC, 0) != HGGC_SUCCESS) {
+            hgMemUnmap(ptr, granularity);
+            hgMemAddressFree(ptr, granularity);
+            hgMemRelease(handle);
+            return false;
+        }
+
+        alloc_handle_ = handle;
+        ptr_ = ptr;
+        size_ = granularity;
+        fabric_handle_ = fh;
+        valid_ = true;
+        return true;
+    }
+
+    void release() {
+        if (not valid_)
+            return;
+        hgMemUnmap(ptr_, size_);
+        hgMemAddressFree(ptr_, size_);
+        hgMemRelease(alloc_handle_);
+        alloc_handle_ = 0;
+        ptr_ = 0;
+        size_ = 0;
+        valid_ = false;
+    }
+
+    bool is_valid() const { return valid_; }
+    size_t size() const { return size_; }
+    const HGmemFabricHandle& fabric_handle() const { return fabric_handle_; }
+
+    // Attempt to import, map, and grant current-device access to a peer's Fabric handle.
+    // Returns false cleanly without poisoning the HGGC context if the peer is unreachable.
+    static bool try_import(const void* handle_data, size_t handle_len, size_t size) {
+        if (handle_data == nullptr or handle_len != sizeof(HGmemFabricHandle) or size == 0)
+            return false;
+
+        (void)hggcFree(nullptr);
+        HGdevice device = 0;
+        if (hgCtxGetDevice(&device) != HGGC_SUCCESS)
+            return false;
+
+        HGmemFabricHandle fh = {};
+        std::memcpy(&fh, handle_data, sizeof(HGmemFabricHandle));
+
+        HGmemGenericAllocationHandle handle = 0;
+        if (hgMemImportFromShareableHandle(&handle, &fh, HG_MEM_HANDLE_TYPE_FABRIC) != HGGC_SUCCESS) {
+            (void)hggcGetLastError();
+            return false;
+        }
+
+        HGdeviceptr ptr = 0;
+        bool ok = false;
+        if (hgMemAddressReserve(&ptr, size, 0, 0, 0) == HGGC_SUCCESS) {
+            if (hgMemMap(ptr, size, 0, handle, 0) == HGGC_SUCCESS) {
+                HGmemAccessDesc access_desc = {};
+                access_desc.location.type = HG_MEM_LOCATION_TYPE_DEVICE;
+                access_desc.location.id = device;
+                access_desc.flags = HG_MEM_ACCESS_FLAGS_PROT_READWRITE;
+                ok = (hgMemSetAccess(ptr, size, &access_desc, 1) == HGGC_SUCCESS);
+                hgMemUnmap(ptr, size);
+            }
+            hgMemAddressFree(ptr, size);
+        }
+        hgMemRelease(handle);
+        (void)hggcGetLastError();
+        return ok;
+    }
+
+private:
+    HGmemGenericAllocationHandle alloc_handle_ = 0;
+    HGdeviceptr ptr_ = 0;
+    size_t size_ = 0;
+    HGmemFabricHandle fabric_handle_ = {};
+    bool valid_ = false;
+};
 
 }  // namespace deep_ep::shared_memory
