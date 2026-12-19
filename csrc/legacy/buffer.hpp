@@ -918,18 +918,32 @@ public:
             recv_scale_hidden_stride = static_cast<int>(recv_x_scales->stride(1));
         }
 
-        // Dispatch
-        EP_HOST_ASSERT(num_ranks * num_ranks * sizeof(int) +                                                                    // Size prefix matrix
-                       num_channels * num_ranks * sizeof(int) +                                                                 // Channel start offset
-                       num_channels * num_ranks * sizeof(int) +                                                                 // Channel end offset
-                       num_channels * num_ranks * sizeof(int) * 2 +                                                             // Queue head and tail
-                       SIZE_512B +                                                                                              // Reserved for align address
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * hidden * recv_x.element_size() +     // Data buffer
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(int) +                        // Source index buffer
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * num_topk * sizeof(int64_t) +         // Top-k index buffer
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * num_topk * sizeof(float) +           // Top-k weight buffer
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(float) * num_scales           // FP8 scale buffer
-                       <= num_nvl_bytes);
+        // Dispatch (compute byte footprint in 64-bit to avoid signed 32-bit overflow at 64 ranks).
+        // If an external config requests a larger ring (e.g. 256/288) than fits inside a compact
+        // intranode buffer, transparently clamp `effective_nvl_recv` to the largest aligned ring
+        // that fits while preserving deadlock-freedom (`>= max(send + 1, 2 * send)`).
+        const size_t n_channels_sz = static_cast<size_t>(num_channels);
+        const size_t n_ranks_sz = static_cast<size_t>(num_ranks);
+        const size_t fixed_bytes = n_ranks_sz * n_ranks_sz * sizeof(int) +
+                                   n_channels_sz * n_ranks_sz * sizeof(int) * 4 +
+                                   SIZE_512B;
+        const size_t per_slot_bytes = static_cast<size_t>(hidden) * recv_x.element_size() +
+                                      sizeof(int) +
+                                      static_cast<size_t>(num_topk) * sizeof(int64_t) +
+                                      static_cast<size_t>(num_topk) * sizeof(float) +
+                                      sizeof(float) * static_cast<size_t>(num_scales);
+        int effective_nvl_recv = config.num_max_nvl_chunked_recv_tokens;
+        const size_t requested_bytes = fixed_bytes + n_channels_sz * n_ranks_sz * static_cast<size_t>(effective_nvl_recv) * per_slot_bytes;
+        if (requested_bytes > static_cast<size_t>(num_nvl_bytes) and static_cast<size_t>(num_nvl_bytes) > fixed_bytes) {
+            const size_t max_fit = (static_cast<size_t>(num_nvl_bytes) - fixed_bytes) / (n_channels_sz * n_ranks_sz * per_slot_bytes);
+            const int aligned_fit = max_fit >= 8 ? static_cast<int>((max_fit / 8) * 8) : static_cast<int>(max_fit);
+            const int min_safe_recv = std::max(config.num_max_nvl_chunked_send_tokens + 1,
+                                               std::min(config.num_max_nvl_chunked_recv_tokens, config.num_max_nvl_chunked_send_tokens * 2));
+            if (aligned_fit >= min_safe_recv)
+                effective_nvl_recv = std::min(effective_nvl_recv, aligned_fit);
+        }
+        EP_HOST_ASSERT(fixed_bytes + n_channels_sz * n_ranks_sz * static_cast<size_t>(effective_nvl_recv) * per_slot_bytes
+                       <= static_cast<size_t>(num_nvl_bytes));
         intranode::dispatch(recv_x.data_ptr(), recv_x_scales_ptr, recv_src_idx.data_ptr<int>(), recv_topk_idx_ptr, recv_topk_weights_ptr, recv_channel_prefix_matrix.data_ptr<int>(),
                             send_head.data_ptr<int>(),
                             x.data_ptr(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
@@ -938,7 +952,7 @@ public:
                             num_topk, num_experts, num_scales,
                             scale_token_stride, scale_hidden_stride,
                             buffer_ptrs_gpu, rank, num_ranks, comm_stream, config.num_sms,
-                            config.num_max_nvl_chunked_send_tokens, config.num_max_nvl_chunked_recv_tokens, timeout_cycles, scale_layout, recv_scale_token_stride, recv_scale_hidden_stride);
+                            config.num_max_nvl_chunked_send_tokens, effective_nvl_recv, timeout_cycles, scale_layout, recv_scale_token_stride, recv_scale_hidden_stride);
 
         // Wait streams
         std::optional<EventHandle> event;
@@ -1039,14 +1053,28 @@ public:
             bias_ptrs[i] = bias.data_ptr();
         }
 
-        // Combine data
+        // Combine data (compute byte footprint in 64-bit to avoid signed 32-bit overflow at 64 ranks).
+        // Mirror dispatch's safe ring clamping when an external config exceeds a compact intranode buffer;
+        // combine's 31 reducer warps require `effective_nvl_recv >= 32 + send_tokens` for deadlock freedom.
         auto recv_x = torch::empty({num_recv_tokens, hidden}, x.options());
-        EP_HOST_ASSERT(num_channels * num_ranks * sizeof(int) * 2 +                                                      // Queue head and tail
-                       SIZE_512B +                                                                                       // Reserved for align address
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * hidden * x.element_size() +    // Data buffer
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * sizeof(int) +                  // Source index buffer
-                       num_channels * num_ranks * config.num_max_nvl_chunked_recv_tokens * num_topk * sizeof(float)       // Top-k weight buffer
-                       <= num_nvl_bytes);
+        const size_t n_channels_sz = static_cast<size_t>(num_channels);
+        const size_t n_ranks_sz = static_cast<size_t>(num_ranks);
+        const size_t fixed_bytes = n_channels_sz * n_ranks_sz * sizeof(int) * 2 + SIZE_512B;
+        const size_t per_slot_bytes = static_cast<size_t>(hidden) * x.element_size() +
+                                      sizeof(int) +
+                                      static_cast<size_t>(num_topk) * sizeof(float);
+        int effective_nvl_recv = config.num_max_nvl_chunked_recv_tokens;
+        const size_t requested_bytes = fixed_bytes + n_channels_sz * n_ranks_sz * static_cast<size_t>(effective_nvl_recv) * per_slot_bytes;
+        if (requested_bytes > static_cast<size_t>(num_nvl_bytes) and static_cast<size_t>(num_nvl_bytes) > fixed_bytes) {
+            const size_t max_fit = (static_cast<size_t>(num_nvl_bytes) - fixed_bytes) / (n_channels_sz * n_ranks_sz * per_slot_bytes);
+            const int aligned_fit = max_fit >= 8 ? static_cast<int>((max_fit / 8) * 8) : static_cast<int>(max_fit);
+            const int min_safe_recv = std::max(32 + config.num_max_nvl_chunked_send_tokens,
+                                               config.num_max_nvl_chunked_send_tokens * 2);
+            if (aligned_fit >= min_safe_recv)
+                effective_nvl_recv = std::min(effective_nvl_recv, aligned_fit);
+        }
+        EP_HOST_ASSERT(fixed_bytes + n_channels_sz * n_ranks_sz * static_cast<size_t>(effective_nvl_recv) * per_slot_bytes
+                       <= static_cast<size_t>(num_nvl_bytes));
         intranode::combine(at::cuda::ScalarTypeToCudaDataType(x.scalar_type()),
                            recv_x.data_ptr(), recv_topk_weights_ptr,
                            x.data_ptr(), topk_weights_ptr, bias_ptrs[0], bias_ptrs[1],
@@ -1054,7 +1082,7 @@ public:
                            send_head.data_ptr<int>(), num_tokens, num_recv_tokens, hidden, num_topk,
                            buffer_ptrs_gpu, rank, num_ranks,
                            comm_stream, config.num_sms,
-                           config.num_max_nvl_chunked_send_tokens, config.num_max_nvl_chunked_recv_tokens, timeout_cycles);
+                           config.num_max_nvl_chunked_send_tokens, effective_nvl_recv, timeout_cycles);
 
         // Wait streams
         std::optional<EventHandle> event;
@@ -1877,7 +1905,27 @@ static void register_apis(pybind11::module_& m) {
         .def("get_nvl_buffer_size_hint", &Config::get_nvl_buffer_size_hint)
         .def("get_rdma_buffer_size_hint", &Config::get_rdma_buffer_size_hint)
         .def("get_num_sms", &Config::get_num_sms);
+    m.def("recompute_nvl_buffer_size_hint", &recompute_nvl_buffer_size_hint);
+    m.def("is_rdma_buffer_size_from_config", &is_rdma_buffer_size_from_config);
     m.def("get_low_latency_rdma_size_hint", &get_low_latency_rdma_size_hint);
+
+    pybind11::class_<shared_memory::FabricProbe>(m, "FabricProbe")
+        .def(pybind11::init<>())
+        .def("init", &shared_memory::FabricProbe::init)
+        .def("release", &shared_memory::FabricProbe::release)
+        .def("is_valid", &shared_memory::FabricProbe::is_valid)
+        .def("size", &shared_memory::FabricProbe::size)
+        .def("get_handle_bytes", [](const shared_memory::FabricProbe& self) {
+            if (not self.is_valid())
+                return pybind11::bytes();
+            return pybind11::bytes(
+                reinterpret_cast<const char*>(&self.fabric_handle()),
+                sizeof(HGmemFabricHandle));
+        })
+        .def_static("try_import", [](const pybind11::bytes& handle_bytes, size_t size) {
+            const std::string buf = handle_bytes;
+            return shared_memory::FabricProbe::try_import(buf.data(), buf.size(), size);
+        });
 
     pybind11::class_<EventHandle>(m, "EventHandle")
         .def(pybind11::init<>())

@@ -30,6 +30,85 @@ def get_container_ip():
         s.close()
     return ip
 
+
+# Supported `local_ranks` values in C++ `Buffer` (`NUM_MAX_NVL_PEERS == 64`).
+_VALID_INTRANODE_LOCAL_RANKS = (2, 4, 8, 16, 32, 64)
+_BUFFER_ALIGNMENT_BYTES = 128
+_MAX_SIGNED_INT_ALIGNED = ((2 ** 31 - 1) // _BUFFER_ALIGNMENT_BYTES) * _BUFFER_ALIGNMENT_BYTES
+_FABRIC_REACHABILITY_CACHE = {}
+
+
+def _make_all_gather(group: Optional[dist.ProcessGroup], comm):
+    if group is not None:
+        rank = group.rank()
+        group_size = group.size()
+        def all_gather_object(obj):
+            object_list = [None] * group_size
+            dist.all_gather_object(object_list, obj, group)
+            return object_list
+        return rank, group_size, all_gather_object
+    if comm is not None:
+        return comm.Get_rank(), comm.Get_size(), comm.allgather
+    raise ValueError("no communicator")
+
+
+def _probe_all_ranks_fabric_reachable(rank: int, hosts: List[int], all_gather_object: Callable) -> bool:
+    """Verify via real HG_MEM_HANDLE_TYPE_FABRIC import/map that all hosts share one Fabric domain.
+
+    Only one representative rank per distinct host allocates a minimum-granularity Fabric probe
+    buffer and imports peers' handles, keeping probe overhead O(num_nodes) without depending on
+    HGML static fabric metadata or initializing sailSHMEM.
+    """
+    cache_key = tuple(hosts)
+    cached = _FABRIC_REACHABILITY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    rep_rank_by_host = {}
+    for r, h in enumerate(hosts):
+        if h not in rep_rank_by_host:
+            rep_rank_by_host[h] = r
+
+    # Single host needs no cross-node Fabric probe.
+    if len(rep_rank_by_host) <= 1:
+        _FABRIC_REACHABILITY_CACHE[cache_key] = True
+        return True
+
+    is_host_rep = (rank == rep_rank_by_host[hosts[rank]])
+    probe = _C.FabricProbe() if is_host_rep else None
+    try:
+        my_payload = None
+        if probe is not None and probe.init():
+            my_payload = (probe.get_handle_bytes(), probe.size())
+
+        all_payloads = all_gather_object(my_payload)
+        rep_ranks = list(rep_rank_by_host.values())
+
+        # Every host representative must successfully export a Fabric handle.
+        if any(all_payloads[r] is None for r in rep_ranks):
+            _FABRIC_REACHABILITY_CACHE[cache_key] = False
+            return False
+
+        local_ok = True
+        if is_host_rep:
+            for peer_rep in rep_ranks:
+                if peer_rep == rank:
+                    continue
+                peer_handle_bytes, peer_size = all_payloads[peer_rep]
+                if not _C.FabricProbe.try_import(peer_handle_bytes, peer_size):
+                    local_ok = False
+                    break
+
+        # Collective gather also synchronizes all remote imports before releasing `probe`.
+        rep_results = all_gather_object(local_ok if is_host_rep else None)
+        all_reachable = all(rep_results[r] is True for r in rep_ranks)
+    finally:
+        if probe is not None:
+            probe.release()
+
+    _FABRIC_REACHABILITY_CACHE[cache_key] = all_reachable
+    return all_reachable
+
 class Buffer:
     """
     The core expert-parallel (EP) communication buffers for Mixture of Experts (MoE) model, which supports:
@@ -84,45 +163,105 @@ class Buffer:
         """
 
         # Initialize the CPP runtime
+        self.rank, self.group_size, all_gather_object = _make_all_gather(group, comm)
         if group is not None:
-            self.rank = group.rank()
-            self.group_size = group.size()
             self.group = group
-            def all_gather_object(obj):
-                object_list = [None] * self.group_size
-                dist.all_gather_object(object_list, obj, group)
-                return object_list
-        elif comm is not None:
-            self.rank = comm.Get_rank()
-            self.group_size = comm.Get_size()
-            def all_gather_object(obj):
-                return comm.allgather(obj)
-        else:
-            raise ValueError("no communicator")
         self.num_nvl_bytes = num_nvl_bytes
         self.num_rdma_bytes = num_rdma_bytes
         self.low_latency_mode = low_latency_mode
         self.local_ranks = 0
         self.num_qps_per_rank = num_qps_per_rank
 
-        # obtain localRanks
+        # Obtain host membership, Config-hint status, and consistent `DEEPEP_USE_INTERNODE` across ranks.
         local_host = DJB2aHash(socket.gethostname() + get_container_ip())
-        hosts = all_gather_object(local_host)
+        local_rdma_from_config = (
+            num_rdma_bytes > 0 and _C.is_rdma_buffer_size_from_config(num_rdma_bytes, self.group_size)
+        )
+        local_use_internode = os.getenv('DEEPEP_USE_INTERNODE', '0').strip().lower() in ('1', 'true', 'yes', 'on')
+        rank_init_info = all_gather_object((local_host, local_rdma_from_config, local_use_internode))
+        hosts = [item[0] for item in rank_init_info]
+        any_rdma_from_config = any(item[1] for item in rank_init_info)
+        use_internode = any(item[2] for item in rank_init_info)
 
         for host in hosts:
             if host == local_host:
                 self.local_ranks += 1
         assert self.local_ranks > 0 and self.local_ranks <= 16
+        host_local_ranks = self.local_ranks
 
-        # icn use status
-        self.icn_use = int(allow_nvlink_for_low_latency_mode) | (int(allow_mnnvl) << 1) | (int(self.group_size == self.local_ranks) << 2)
-        # force intranode
-        env_icn_peers = int(os.getenv('DEEPEP_NUM_MAX_ICN_PEERS', -1))
-        if env_icn_peers == self.group_size and self.group_size <= 64 and self.group_size > self.local_ranks:
-            self.local_ranks = self.group_size
-            use_fabric = True
+        # icn use status (bit 2 tracks single-host topology for LL direct path)
+        self.icn_use = int(allow_nvlink_for_low_latency_mode) | (int(allow_mnnvl) << 1) | (int(self.group_size == host_local_ranks) << 2)
+
+        # Resolve multi-node intranode (Fabric) mode:
+        # 1) Explicit `DEEPEP_USE_INTERNODE=1` forces the RDMA internode path (skipping Fabric).
+        # 2) Explicit `DEEPEP_NUM_MAX_ICN_PEERS` overrides auto-detection (e.g. set to host device count to force RDMA).
+        # 3) Otherwise, for multi-node groups of supported intranode size with non-zero `num_nvl_bytes`
+        #    (or an empty non-LL buffer for barrier/layout), probe cross-node Fabric reachability
+        #    and default to multi-node intranode whenever supported (including dual-purpose
+        #    `low_latency_mode=True` + `num_nvl_bytes > 0` buffers, while preserving `num_rdma_bytes`
+        #    for low-latency kernels).
+        env_icn_peers_str = os.getenv('DEEPEP_NUM_MAX_ICN_PEERS')
+        auto_fabric_promoted = False
+        if use_internode:
+            use_fabric = False
+        elif env_icn_peers_str is not None and env_icn_peers_str.strip() != '':
+            env_icn_peers = int(env_icn_peers_str)
+            if env_icn_peers == self.group_size and self.group_size <= 64 and self.group_size > host_local_ranks:
+                self.local_ranks = self.group_size
+                use_fabric = True
+            else:
+                use_fabric = False
+        elif (self.group_size > host_local_ranks
+              and self.group_size in _VALID_INTRANODE_LOCAL_RANKS
+              and (num_nvl_bytes > 0 or (not low_latency_mode and num_rdma_bytes == 0))):
+            if _probe_all_ranks_fabric_reachable(self.rank, hosts, all_gather_object):
+                self.local_ranks = self.group_size
+                use_fabric = True
+                auto_fabric_promoted = True
+            else:
+                use_fabric = False
         else:
             use_fabric = False
+
+        # Reconcile buffer sizes after auto-promoting to multi-node intranode:
+        # - Sync the max recomputed `num_nvl_bytes` across all ranks (handles rank-0-only Config callers).
+        # - Scale manually sized intranode buffers when needed; in non-LL mode stay within the caller's
+        #   original total buffer budget and zero C++ `num_rdma_bytes` to skip sailSHMEM/RDMA.
+        # - In dual-purpose `low_latency_mode=True` buffers, keep `num_rdma_bytes` intact for LL
+        #   kernels and cap `num_nvl_bytes <= INT_MAX` (128B aligned) per `buffer.hpp` constraint.
+        # - Keep `self.num_rdma_bytes` at the caller's requested value so caller buffer caches
+        #   checking `buffer.num_rdma_bytes < num_rdma_bytes` do not repeatedly reallocate `Buffer`.
+        if auto_fabric_promoted:
+            orig_nvl_bytes, orig_rdma_bytes = num_nvl_bytes, num_rdma_bytes
+            if num_nvl_bytes > 0:
+                local_nvl_bytes = _C.recompute_nvl_buffer_size_hint(
+                    num_nvl_bytes, self.group_size, self.local_ranks)
+                num_nvl_bytes = max(all_gather_object(local_nvl_bytes))
+                if num_nvl_bytes == orig_nvl_bytes and not any_rdma_from_config:
+                    node_ratio = max(1, (self.local_ranks + host_local_ranks - 1) // host_local_ranks)
+                    if low_latency_mode:
+                        # Dual-purpose LL buffer keeps `num_rdma_bytes`; cap `num_nvl_bytes` at 128B-aligned INT_MAX.
+                        scaled_nvl = min(orig_nvl_bytes * node_ratio, _MAX_SIGNED_INT_ALIGNED)
+                    elif orig_rdma_bytes > 0:
+                        scaled_nvl = min(orig_nvl_bytes * node_ratio, orig_nvl_bytes + orig_rdma_bytes)
+                    else:
+                        scaled_nvl = orig_nvl_bytes
+                    num_nvl_bytes = ((scaled_nvl + _BUFFER_ALIGNMENT_BYTES - 1) // _BUFFER_ALIGNMENT_BYTES) * _BUFFER_ALIGNMENT_BYTES
+                elif low_latency_mode:
+                    num_nvl_bytes = min(num_nvl_bytes, _MAX_SIGNED_INT_ALIGNED)
+                self.num_nvl_bytes = num_nvl_bytes
+            if not low_latency_mode and num_rdma_bytes > 0:
+                num_rdma_bytes = 0
+            if self.rank == 0:
+                num_hosts = len(set(hosts))
+                mode_tag = 'dual intranode + low-latency' if low_latency_mode else 'multi-node intranode'
+                print(
+                    f'[DeepEP] Auto-detected same-Fabric domain ({self.group_size} ranks across '
+                    f'{num_hosts} hosts): enabled {mode_tag} (use_fabric=True), '
+                    f'num_nvl_bytes {orig_nvl_bytes} -> {num_nvl_bytes} B, '
+                    f'num_rdma_bytes {orig_rdma_bytes} -> {num_rdma_bytes} B',
+                    flush=True,
+                )
 
         self.explicitly_destroy = explicitly_destroy
 
@@ -434,6 +573,11 @@ class Buffer:
         return Buffer._round_chunk(chunk, 4, 64, 4)
 
     @staticmethod
+    def _recommend_intranode_recv_tokens(num_ranks: int) -> int:
+        # Matches `recommended_intranode_nvl_recv_tokens` in `csrc/legacy/config.hpp`.
+        return 256 if num_ranks <= 8 else 128
+
+    @staticmethod
     def get_intranode_dispatch_config(num_ranks: int, hidden: int,
                                       dtype: str = 'bf16') -> Config:
         """Get a case-aware intranode dispatch config.
@@ -452,9 +596,8 @@ class Buffer:
             config: the recommended config.
         """
         chunk = Buffer._recommend_intranode_chunk(num_ranks, hidden, dtype, False)
-        # Keep nvl_recv / rdma params from the rank-only dispatch default; only the
-        # NVL send-chunk is tuned per (platform, ranks, hidden, dtype).
-        _, nvl_recv, rdma_send, rdma_recv = Buffer._DISPATCH_BASE.get(num_ranks, (0, 256, 6, 128))
+        nvl_recv = max(Buffer._recommend_intranode_recv_tokens(num_ranks), chunk * 2)
+        _, _, rdma_send, rdma_recv = Buffer._DISPATCH_BASE.get(num_ranks, (0, nvl_recv, 6, 128))
         return Config(Buffer.num_sms, chunk, nvl_recv, rdma_send, rdma_recv)
 
     @staticmethod
@@ -473,9 +616,8 @@ class Buffer:
             config: the recommended config.
         """
         chunk = Buffer._recommend_intranode_chunk(num_ranks, hidden, 'bf16', True)
-        # Keep nvl_recv / rdma params from the rank-only combine default; only the
-        # NVL send-chunk is tuned per (platform, ranks, hidden).
-        _, nvl_recv, rdma_send, rdma_recv = Buffer._COMBINE_BASE.get(num_ranks, (0, 256, 6, 128))
+        nvl_recv = max(Buffer._recommend_intranode_recv_tokens(num_ranks), 32 + chunk)
+        _, _, rdma_send, rdma_recv = Buffer._COMBINE_BASE.get(num_ranks, (0, nvl_recv, 6, 128))
         return Config(Buffer.num_sms, chunk, nvl_recv, rdma_send, rdma_recv)
 
     def low_latency_config_check(self, num_local_experts):
