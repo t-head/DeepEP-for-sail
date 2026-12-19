@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <hgml.h>
 
 #include "kernels/legacy/api.cuh"
@@ -33,6 +34,7 @@ inline uint get_hgml_device_count() {
 inline void shutdown_hgml() {
     if (hgml_initialized) {
         HGML_CHECK(hgmlShutdown());
+        hgml_initialized = false;
     }
 }
 
@@ -74,7 +76,7 @@ struct Config {
 
         num_local_devices = get_hgml_device_count();
         const char* pNumEnv = getenv("DEEPEP_NUM_MAX_ICN_PEERS");
-        if (pNumEnv) {
+        if (pNumEnv != nullptr and pNumEnv[0] != '\0') {
             num_local_devices = std::atoi(pNumEnv);
         }
     }
@@ -86,47 +88,70 @@ struct Config {
     size_t get_nvl_buffer_size_hint(size_t hidden_bytes, int num_ranks) const {
         // Below are some assumptions
         // TODO: add assertions
-        constexpr int kNumMaxTopK = 128;
-        constexpr int kNumMaxScales = 128;
+        constexpr size_t kNumMaxTopK = 128;
+        constexpr size_t kNumMaxScales = 128;
+        EP_HOST_ASSERT(num_local_devices > 0);
         EP_HOST_ASSERT(num_ranks < num_local_devices or num_ranks % num_local_devices == 0);
         EP_HOST_ASSERT(num_ranks <= num_local_devices or num_sms % 2 == 0);
-        const auto num_rdma_ranks = std::max(num_ranks / num_local_devices, 1);
-        const auto num_nvl_ranks = std::min(num_ranks, num_local_devices);
-        const int num_channels = num_sms / 2;
+        const size_t num_rdma_ranks = static_cast<size_t>(std::max(num_ranks / num_local_devices, 1));
+        const size_t num_nvl_ranks = static_cast<size_t>(std::min(num_ranks, num_local_devices));
+        const size_t num_channels = static_cast<size_t>(num_sms / 2);
+        const size_t num_recv_tokens = static_cast<size_t>(num_max_nvl_chunked_recv_tokens);
+        const size_t total_slots = num_channels * num_nvl_ranks * num_recv_tokens;
 
         size_t num_bytes = 0;
-        num_bytes += num_channels * num_nvl_ranks * (2 * num_rdma_ranks + 3) * sizeof(int);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * hidden_bytes;
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * internode::get_source_meta_bytes();
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(int64_t);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxTopK * sizeof(float);
-        num_bytes += num_channels * num_nvl_ranks * num_max_nvl_chunked_recv_tokens * kNumMaxScales * sizeof(float);
+        if (num_ranks <= num_local_devices) {
+            // Pure intranode layout (matches `intranode_dispatch` / `intranode_combine` in buffer.hpp):
+            // prefix matrix + channel offsets/head/tail + 512B alignment + per-slot payload.
+            // Intranode kernels enforce `num_topk <= 32`, so reserving 32 top-k slots instead of
+            // 128 avoids ~1.1 KiB/slot (~250 MiB/PPU at 64 ranks) of unusable metadata padding.
+            constexpr size_t kIntranodeMaxTopK = 32;
+            constexpr size_t kAlignReserveBytes = 512;
+            num_bytes += num_nvl_ranks * num_nvl_ranks * sizeof(int);
+            num_bytes += num_channels * num_nvl_ranks * 4 * sizeof(int);
+            num_bytes += kAlignReserveBytes;
+            num_bytes += total_slots * hidden_bytes;
+            num_bytes += total_slots * sizeof(int);
+            num_bytes += total_slots * kIntranodeMaxTopK * sizeof(int64_t);
+            num_bytes += total_slots * kIntranodeMaxTopK * sizeof(float);
+            num_bytes += total_slots * kNumMaxScales * sizeof(float);
+        } else {
+            num_bytes += num_channels * num_nvl_ranks * (2 * num_rdma_ranks + 3) * sizeof(int);
+            num_bytes += total_slots * hidden_bytes;
+            num_bytes += total_slots * static_cast<size_t>(internode::get_source_meta_bytes());
+            num_bytes += total_slots * kNumMaxTopK * sizeof(int64_t);
+            num_bytes += total_slots * kNumMaxTopK * sizeof(float);
+            num_bytes += total_slots * kNumMaxScales * sizeof(float);
+        }
         num_bytes = ((num_bytes + 127) / 128) * 128;
         return num_bytes;
     }
 
     size_t get_rdma_buffer_size_hint(int64_t hidden_bytes, int num_ranks) const {
+        EP_HOST_ASSERT(num_local_devices > 0);
         // Legacy mode
         if (num_ranks <= num_local_devices)
             return 0;
 
         // Below are some assumptions
         // TODO: add assertions
-        constexpr int kNumMaxTopK = 128;
-        constexpr int kNumMaxScales = 128;
+        constexpr size_t kNumMaxTopK = 128;
+        constexpr size_t kNumMaxScales = 128;
         EP_HOST_ASSERT(num_ranks % num_local_devices == 0);
         EP_HOST_ASSERT(num_sms % 2 == 0);
-        const int num_rdma_ranks = num_ranks / num_local_devices;
-        const int num_channels = num_sms / 2;
+        const size_t num_rdma_ranks = static_cast<size_t>(num_ranks / num_local_devices);
+        const size_t num_channels = static_cast<size_t>(num_sms / 2);
+        const size_t num_recv_tokens = static_cast<size_t>(num_max_rdma_chunked_recv_tokens);
+        const size_t total_slots = num_channels * num_rdma_ranks * num_recv_tokens;
 
         size_t num_bytes = 0;
-        num_bytes += num_channels * num_rdma_ranks * (num_local_devices * 2 + 2) * 2 * sizeof(int);
-        num_bytes += num_channels * num_rdma_ranks * num_max_rdma_chunked_recv_tokens * hidden_bytes * 2;
-        num_bytes += num_channels * num_rdma_ranks * num_max_rdma_chunked_recv_tokens * internode::get_source_meta_bytes() * 2;
-        num_bytes += num_channels * num_rdma_ranks * num_max_rdma_chunked_recv_tokens * kNumMaxTopK * sizeof(int64_t) * 2;
-        num_bytes += num_channels * num_rdma_ranks * num_max_rdma_chunked_recv_tokens * kNumMaxTopK * sizeof(float) * 2;
-        num_bytes += num_channels * num_rdma_ranks * num_max_rdma_chunked_recv_tokens * kNumMaxScales * sizeof(float) * 2;
-        num_bytes += num_channels * num_rdma_ranks * num_max_rdma_chunked_recv_tokens * sizeof(int4) * 2;
+        num_bytes += num_channels * num_rdma_ranks * (static_cast<size_t>(num_local_devices) * 2 + 2) * 2 * sizeof(int);
+        num_bytes += total_slots * static_cast<size_t>(hidden_bytes) * 2;
+        num_bytes += total_slots * static_cast<size_t>(internode::get_source_meta_bytes()) * 2;
+        num_bytes += total_slots * kNumMaxTopK * sizeof(int64_t) * 2;
+        num_bytes += total_slots * kNumMaxTopK * sizeof(float) * 2;
+        num_bytes += total_slots * kNumMaxScales * sizeof(float) * 2;
+        num_bytes += total_slots * sizeof(int4) * 2;
         num_bytes = ((num_bytes + 127) / 128) * 128;
         return num_bytes;
     }
