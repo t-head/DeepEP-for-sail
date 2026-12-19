@@ -40,6 +40,10 @@ __device__ __forceinline__ void memory_fence() {
     asm volatile("ppu.fence.acq_rel.sys;":: : "memory");
 }
 
+__device__ __forceinline__ void memory_fence_acquire_sys() {
+    asm volatile("ppu.fence.acquire.sys;":: : "memory");
+}
+
 __device__ __forceinline__ void memory_fence_gpu() {
     asm volatile("ppu.fence.acq_rel.gpu;":: : "memory");
 }
@@ -50,10 +54,6 @@ __device__ __forceinline__ void memory_fence_cta() {
 
 __device__  __forceinline__ void st_relaxed_sys_global(const int *ptr, int val) {
     asm volatile("ppu.st.relaxed.sys.global.s32 [%0], %1;"::"l"(ptr), "r"(val) : "memory");
-}
-
-__device__  __forceinline__ void st_relaxed_sys_global(const int64_t *ptr, int64_t val) {
-    asm volatile("ppu.st.relaxed.sys.global.s64 [%0], %1;"::"l"(ptr), "l"(val) : "memory");
 }
 
 __device__  __forceinline__ void st_release_sys_global(const int *ptr, int val) {
@@ -540,14 +540,6 @@ __device__ __forceinline__ uint32_t ballot_sync_full(int pred) {
         "ppu.vote.ballot.sync.b32 %0, p, 0xffffffff;\n\t"
         "}" : "=r"(mask) : "r"(pred));
     return mask;
-}
-
-// Post-grid.sync() P2P notification store.
-// cg::this_grid().sync() in RDC/sys-fence builds already emits smem.fence.sys +
-// vmem/smem.wbinv.kp0 on every SM before releasing CTAs, so st_relaxed_sys_global
-// avoids redundant full-cache flushes.
-__device__ __forceinline__ void st_p2p_notify_post_grid_sync(int64_t* ptr, int64_t val) {
-    st_relaxed_sys_global(ptr, val);
 }
 
 constexpr float kFP8Margin = 1e-4;

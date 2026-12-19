@@ -369,8 +369,9 @@ __device__ __forceinline__ int wait_recv_count(
     const int64_t* count_ptr = rdma_recv_count + local_expert_idx * num_ranks + src_rank;
     int64_t val = 0;
     if constexpr (kIcnOnly) {
-        // Phase-2 payload loads use L1-bypassing (.kp2) reads from L2-coherent
-        // P2P memory, so no post-poll acquire flush is needed.
+        // Poll with volatile loads to avoid per-iteration cache invalidations;
+        // warp 0 issues a single CTA-wide system acquire fence for non-empty CTAs
+        // right before the Phase-2 __syncthreads().
         while ((val = ld_volatile_global(count_ptr)) == 0);
     } else {
         const auto src_p2p_ptr = Backend::p2p_ptr(
@@ -381,12 +382,6 @@ __device__ __forceinline__ int wait_recv_count(
         }
         if (val == 0) {
             while ((val = ld_volatile_global(count_ptr)) == 0);
-            constexpr int64_t kRdmaZeroCount = (Backend::kind == BackendKind::PcclGin) ? 1 : -1;
-            // Issue acquire only when a remote RDMA peer delivered at least one token;
-            // skips post-poll L1/scalar cache invalidation for zero-token notifications
-            // and for L2-coherent P2P peers whose Phase-2 loads bypass L1 (.kp2).
-            if (src_p2p_ptr == 0 and val != kRdmaZeroCount)
-                val = ld_acquire_sys_global(count_ptr);
             if constexpr (Backend::kind == BackendKind::PcclGin) {
                 if (src_p2p_ptr == 0)
                     val = -val;
@@ -906,7 +901,7 @@ if constexpr (!kSkipCompile) {
             const auto dst_ptr = reinterpret_cast<uint64_t>(rdma_recv_count + dst_expert_local_idx * num_ranks + rank);
             const auto dst_p2p_ptr = Backend::p2p_ptr(comm_handle, dst_ptr, rank, dst_rank);
             if constexpr (kIcnOnly) {
-                st_p2p_notify_post_grid_sync(reinterpret_cast<int64_t*>(dst_p2p_ptr), static_cast<int64_t>(-num_tokens_sent - 1));
+                st_release_sys_global(reinterpret_cast<int64_t*>(dst_p2p_ptr), static_cast<int64_t>(-num_tokens_sent - 1));
             } else {
                 if (dst_p2p_ptr == 0) {
                     if constexpr (Backend::kind == BackendKind::Sailshmem) {
@@ -921,7 +916,7 @@ if constexpr (!kSkipCompile) {
                                             dst_rank, dst_expert_local_idx);
                     }
                 } else {
-                    st_p2p_notify_post_grid_sync(reinterpret_cast<int64_t*>(dst_p2p_ptr), static_cast<int64_t>(-num_tokens_sent - 1));
+                    st_release_sys_global(reinterpret_cast<int64_t*>(dst_p2p_ptr), static_cast<int64_t>(-num_tokens_sent - 1));
                 }
             }
 
@@ -1111,6 +1106,10 @@ if constexpr (!kSkipCompile) {
                             pack2<int, int64_t>(count, begin);
                 }
             }
+            // Establish system-scope acquire visibility (L1/L2 cache invalidation) once per
+            // non-empty CTA right before the __syncthreads() that releases Phase-2 payload loads.
+            if (lane_id == WARP_SIZE - 1 and prefix > 0)
+                memory_fence_acquire_sys();
         }
         __syncthreads();
 
