@@ -67,7 +67,9 @@ namespace deep_ep::legacy {
 
 namespace internode_ll {
 
-#if !defined(DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE)
+// Count of usable named barriers: barrier 0 is reserved for
+// __syncthreads(), leaving ids 1..15 for per-warp-group syncs in non-TB mode.
+constexpr int kNumMaxNamedBarrierGroups = 15;
 
 // Integer ceil division. Spelled out locally rather than using utils.cuh's
 // ceil_div so this header stays free of that header's device intrinsics; see the
@@ -91,10 +93,41 @@ struct DispatchLaunchGeometry {
 };
 
 inline DispatchLaunchGeometry dispatch_launch_geometry(int num_experts, int num_tokens,
-                                                      int num_device_sms, int device_capability) {
+                                                      int num_device_sms, int device_capability,
+                                                      bool token_balanced, int num_topk,
+                                                      int num_ranks, bool icn_only) {
+    if (token_balanced) {
+        // Token-balanced receive uses CTA barriers rather than per-group named barriers,
+        // so one CTA can serve up to WARP_SIZE (32) tasks on any architecture.
+        // On architectures supporting 2 co-resident 16-warp CTAs/SM (device_capability >= 89),
+        // split each SM into 2 CTAs when concurrency benefits (more tokens or ranks than SMs,
+        // or multi-node RDMA where smaller per-CTA wait sets reduce head-of-line blocking),
+        // provided each CTA fits its tasks and single-slot top-k warps (leaving at least one
+        // spare warp for next-token quantization overlap when a CTA handles multiple tokens).
+        constexpr int kNumWarps = 32;
+        constexpr int kHalfWarps = kNumWarps / 2;
+        if (device_capability >= 89) {
+            const int half_eff_sms = num_device_sms * 2;
+            const int half_groups = dispatch_ceil_div(num_experts, half_eff_sms);
+            // Split each SM into 2 x 16-warp CTAs when there are multiple tokens per SM,
+            // when num_ranks exceeds 2x SMs (num_ranks > half_eff_sms),
+            // or on multi-node RDMA where smaller per-CTA QP wait sets reduce arrival skew.
+            const bool want_more_ctas = (num_tokens > num_device_sms) or
+                                        (num_ranks > half_eff_sms) or
+                                        (not icn_only);
+            const bool needs_spare_quant_warp = (num_tokens > half_eff_sms);
+            const bool topk_fits = needs_spare_quant_warp ? (num_topk < kHalfWarps)
+                                                          : (num_topk <= kHalfWarps);
+            if (want_more_ctas and topk_fits and half_groups <= kHalfWarps) {
+                return {half_eff_sms, half_groups, 1, kHalfWarps, half_eff_sms, half_eff_sms * kHalfWarps};
+            }
+        }
+        return {num_device_sms, dispatch_ceil_div(num_experts, num_device_sms),
+                1, kNumWarps, num_device_sms, num_device_sms * kNumWarps};
+    }
     // Count of usable PTX named barriers: barrier 0 is reserved for
     // __syncthreads(), leaving ids 1..15 for the per-warp-group syncs.
-    constexpr int kNumMaxWarpGroups = 15;
+    constexpr int kNumMaxWarpGroups = kNumMaxNamedBarrierGroups;
 
     int max_warps = 32;
     auto fits_experts = [&](int eff_sms, int warps) {
@@ -122,6 +155,8 @@ inline DispatchLaunchGeometry dispatch_launch_geometry(int num_experts, int num_
     geo.max_supported_experts = num_device_sms * kNumMaxWarpGroups;
     return geo;
 }
+
+#if !defined(DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE)
 
 // Entry points, one translation unit each. `single_slot` maps exactly one warp
 // to one top-k slot and requires num_topk <= num_warps; `multi_slot` walks the

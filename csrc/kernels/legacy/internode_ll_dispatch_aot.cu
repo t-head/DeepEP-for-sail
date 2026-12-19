@@ -2,11 +2,10 @@
 // internode_ll dispatch AOT instantiation for the single-slot send mapping
 // (kMultiSlotTopK = false), i.e. exactly one warp per top-k slot.
 //
-// This is the hot path: every geometry with num_topk <= num_warps lands here,
-// which on PPU means every supported num_topk up to 22 (num_warps is 22..32
-// there because device_capability < 89 rules out the halved warp budget). Keeping the
-// warp-strided loop out of this instantiation is what makes its codegen match
-// the pre-num_topk-16 kernel; see internode_ll_dispatch.cuh.
+// This is the hot path: every geometry with num_topk <= num_warps lands here
+// (all 32-warp geometries for num_topk <= 22, plus halved 16-warp geometries
+// whenever num_topk fits). Keeping the warp-strided loop out of this instantiation
+// avoids register spills on the common single-slot path; see internode_ll_dispatch.cuh.
 //
 // The shared host-side launcher lives in internode_ll_dispatch_aot_impl.cuh,
 // and the runtime choice between this object and the multi-slot one is made in

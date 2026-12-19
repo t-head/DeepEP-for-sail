@@ -64,7 +64,7 @@ inline const KernelEnvCache& getKernelEnvCache() {
             strtoll(disable_hgtx_env ? disable_hgtx_env : "0", NULL, 0) == 1,
             strtoll(all_warps_send_env ? all_warps_send_env : "0", NULL, 0) == 1,
             strtoll(combine_token_balanced_env ? combine_token_balanced_env : "0", NULL, 0) == 1,
-            strtoll(dispatch_token_balanced_env ? dispatch_token_balanced_env : "0", NULL, 0) == 1,
+            strtoll(dispatch_token_balanced_env ? dispatch_token_balanced_env : "1", NULL, 0) == 1,
             (int)strtoll(combine_num_sms_env ? combine_num_sms_env : "0", NULL, 0),
             (int)strtoll(combine_num_warps_env ? combine_num_warps_env : "0", NULL, 0),
             strtoll(combine_topk_fallback_env ? combine_topk_fallback_env : "0", NULL, 0) == 1,

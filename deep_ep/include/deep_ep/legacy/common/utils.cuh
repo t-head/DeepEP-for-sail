@@ -40,6 +40,10 @@ __device__ __forceinline__ void memory_fence() {
     asm volatile("ppu.fence.acq_rel.sys;":: : "memory");
 }
 
+__device__ __forceinline__ void memory_fence_acquire_sys() {
+    asm volatile("ppu.fence.acquire.sys;":: : "memory");
+}
+
 __device__ __forceinline__ void memory_fence_gpu() {
     asm volatile("ppu.fence.acq_rel.gpu;":: : "memory");
 }
@@ -517,6 +521,25 @@ __forceinline__ __device__ int get_lane_id() {
     int lane_id;
     asm("ppu.mov.s32 %0, %laneid;" : "=r"(lane_id));
     return lane_id;
+}
+
+// Full-warp (mask = 0xffffffff) warp sync / ballot primitives.
+// Precondition: all 32 lanes of the warp must be converged at the call site.
+// Emitting the full-mask PPU instructions directly avoids lowering to
+// v.mov.pqchk2s plus a non-inlined <__ppukernel_*> stub in large kernels
+// (which would make the kernel non-leaf and inflate stack/VGPR usage).
+__device__ __forceinline__ void syncwarp_full() {
+    asm volatile("ppu.bar.warp.sync 0xffffffff;" ::: "memory");
+}
+
+__device__ __forceinline__ uint32_t ballot_sync_full(int pred) {
+    uint32_t mask;
+    asm volatile("{\n\t"
+        ".reg .pred p;\n\t"
+        "ppu.cmpp.ne.s32 p, %1, 0;\n\t"
+        "ppu.vote.ballot.sync.b32 %0, p, 0xffffffff;\n\t"
+        "}" : "=r"(mask) : "r"(pred));
+    return mask;
 }
 
 constexpr float kFP8Margin = 1e-4;
