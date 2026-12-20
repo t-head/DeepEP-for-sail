@@ -26,7 +26,11 @@ struct KernelEnvCache {
     // in the send wave.
     bool all_warps_send;
     bool combine_token_balanced;
-    bool dispatch_token_balanced;
+    // Tri-state override for token-balanced low-latency dispatch:
+    //   -1 (unset): auto — enabled on ICN-only paths, disabled on RDMA/hybrid paths
+    //    0: force disabled
+    //    1: force enabled
+    int dispatch_token_balanced;
     // Optional overrides for the token-balanced combine launcher shape.
     // Only consulted when combine_token_balanced==true. 0 means auto (unchanged behavior).
     // Rationale: the default token-balanced launch uses grid=num_device_sms + blockDim=1024,
@@ -44,6 +48,10 @@ struct KernelEnvCache {
     // between the kEnableProfiler=true/false template instantiations based on
     // this flag; JIT kernels bake the same value into the JIT source string.
     bool enable_profiler;
+
+    bool use_dispatch_token_balanced(bool icn_only) const {
+        return dispatch_token_balanced < 0 ? icn_only : (dispatch_token_balanced == 1);
+    }
 };
 
 inline const KernelEnvCache& getKernelEnvCache() {
@@ -64,7 +72,9 @@ inline const KernelEnvCache& getKernelEnvCache() {
             strtoll(disable_hgtx_env ? disable_hgtx_env : "0", NULL, 0) == 1,
             strtoll(all_warps_send_env ? all_warps_send_env : "0", NULL, 0) == 1,
             strtoll(combine_token_balanced_env ? combine_token_balanced_env : "0", NULL, 0) == 1,
-            strtoll(dispatch_token_balanced_env ? dispatch_token_balanced_env : "1", NULL, 0) == 1,
+            (dispatch_token_balanced_env && dispatch_token_balanced_env[0] != '\0')
+                ? (int)strtoll(dispatch_token_balanced_env, NULL, 0)
+                : -1,
             (int)strtoll(combine_num_sms_env ? combine_num_sms_env : "0", NULL, 0),
             (int)strtoll(combine_num_warps_env ? combine_num_warps_env : "0", NULL, 0),
             strtoll(combine_topk_fallback_env ? combine_topk_fallback_env : "0", NULL, 0) == 1,

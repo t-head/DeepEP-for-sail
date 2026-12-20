@@ -55,8 +55,9 @@ void dispatch_aot_impl(DEEPEP_LL_DISPATCH_AOT_PARAMS) {
     constexpr int kNumMaxTopK = 32;
 
     const bool icn_only = is_icn_only(icn_use);
+    const bool dispatch_token_balanced = env.use_dispatch_token_balanced(icn_only);
     const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms,
-                                              device_capability, env.dispatch_token_balanced,
+                                              device_capability, dispatch_token_balanced,
                                               num_topk, num_ranks, icn_only);
     num_device_sms = geo.num_device_sms;
     const int num_warp_groups = geo.num_warp_groups;
@@ -66,8 +67,8 @@ void dispatch_aot_impl(DEEPEP_LL_DISPATCH_AOT_PARAMS) {
     const auto num_warps = geo.num_warps;
     const auto num_sms = geo.num_sms;
     EP_HOST_ASSERT(num_warps <= WARP_SIZE);
-    EP_HOST_ASSERT(env.dispatch_token_balanced ? (num_warp_groups <= num_warps)
-                                               : (num_warp_groups <= kNumMaxNamedBarrierGroups));
+    EP_HOST_ASSERT(dispatch_token_balanced ? (num_warp_groups <= num_warps)
+                                           : (num_warp_groups <= kNumMaxNamedBarrierGroups));
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     // One warp per top-k slot is only valid when there are enough warps. The
     // runtime dispatcher in internode_ll_aot.cu routes geometries that violate
@@ -136,7 +137,7 @@ do { \
 
 #define DISPATCH_LAUNCH_CASE_IMPL(BK, HANDLE, RCOUNT, NCLEAN, hidden, quantSize) { \
     decltype(&dispatch<BK, false, false, false, false, hidden, QUANT_SIZE_CHANNEL, kNumBlocksPerSm, true, true, false, kMultiSlotTopK>) dispatch_func = nullptr; \
-    const bool dispatch_token_balanced_enabled = env_cache.dispatch_token_balanced; \
+    const bool dispatch_token_balanced_enabled = dispatch_token_balanced; \
     if (device_capability < 89 && attr[1].value.yieldMultiprocessor == HGAD_YIELD_MULTIPROCESSOR_DISPERSE) { \
         if (icn_only) { \
             if (dispatch_token_balanced_enabled) \

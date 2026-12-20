@@ -479,7 +479,7 @@ Communication-library-specific NIC/provider settings are configured in sailSHMEM
 | `DEEPEP_DESYNC_BARRIER` | `0` | Add Legacy low-latency barriers for benchmark synchronization |
 | `DEEPEP_USE_DIRECT` | `0` | ICN-only low-latency direct dispatch; affects buffer layout and must be set before size hints/construction on every rank |
 | `DEEPEP_DIRECT_ALL_WARPS_SEND` | `0` | Increase send participation in the direct path |
-| `DEEPEP_DISPATCH_TOKEN_BALANCED` | `1` | Token-balanced low-latency dispatch scheduling |
+| `DEEPEP_DISPATCH_TOKEN_BALANCED` | Auto (`1` for ICN-only, `0` otherwise) | Token-balanced low-latency dispatch scheduling; set `1` or `0` to override |
 | `DEEPEP_COMBINE_TOKEN_BALANCED` | `0` | Token-balanced low-latency combine scheduling |
 | `DEEPEP_COMBINE_NUM_SMS` / `DEEPEP_COMBINE_NUM_WARPS` | `0` (automatic) | Override supported low-latency combine launch geometry; values must satisfy kernel constraints |
 | `DEEPEP_COMBINE_TOPK_FALLBACK` | `0` | Force dynamic TopK for AOT combine comparison/debugging |

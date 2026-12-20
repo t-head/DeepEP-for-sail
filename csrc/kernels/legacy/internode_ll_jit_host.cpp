@@ -55,8 +55,9 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
     // configurations where num_warps_per_group collapses to 1.
     constexpr int kNumMaxTopK = 32;
     const bool icn_only = is_icn_only(icn_use);
+    const bool dispatch_token_balanced = env.use_dispatch_token_balanced(icn_only);
     const auto geo = dispatch_launch_geometry(num_experts, num_tokens, num_device_sms,
-                                              device_capability, env.dispatch_token_balanced,
+                                              device_capability, dispatch_token_balanced,
                                               num_topk, num_ranks, icn_only);
     num_device_sms = geo.num_device_sms;
     const int num_warp_groups = geo.num_warp_groups;
@@ -66,8 +67,8 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
     const int num_warps = geo.num_warps;
     const int num_sms = geo.num_sms;
     EP_HOST_ASSERT(num_warps <= WARP_SIZE);
-    EP_HOST_ASSERT(env.dispatch_token_balanced ? (num_warp_groups <= num_warps)
-                                               : (num_warp_groups <= kNumMaxNamedBarrierGroups));
+    EP_HOST_ASSERT(dispatch_token_balanced ? (num_warp_groups <= num_warps)
+                                           : (num_warp_groups <= kNumMaxNamedBarrierGroups));
     EP_HOST_ASSERT(num_topk <= kNumMaxTopK);
     // Only when a warp has to serve more than one top-k slot do we need the
     // warp-strided send loop in the kernel. Passing this as a template argument
@@ -115,7 +116,7 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
         .hidden = hidden, .quant_size = effective_quant_size,
         .num_blocks_per_sm = num_blocks_per_sm,
         .icn_only = icn_only, .mxfp4_scale_row_major = mxfp4_scale_row_major,
-        .dispatch_token_balanced = env.dispatch_token_balanced,
+        .dispatch_token_balanced = dispatch_token_balanced,
         .enable_profiler = env.enable_profiler,
         .multi_slot_topk = multi_slot_topk,
         .packed_recv_x = packed_recv_x, .packed_recv_x_scales = packed_recv_x_scales,
