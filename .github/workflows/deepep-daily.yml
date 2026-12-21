@@ -339,6 +339,7 @@ jobs:
           export PIP_INDEX_URL="https://download.t-head.cn/artifactory/api/pypi/pypi_index/simple/"
           apt update -y
           apt install -y rdma-core libboost-all-dev
+          bash "${source_home}/.github/xtest/daily/install_hpn.sh"
           python -m pip install mkl==2021.1.1 'packaging>=22'
           export MPI_HOME=/usr/lib/x86_64-linux-gnu/openmpi
           export DISABLE_LLVM_WERROR=1
@@ -465,6 +466,13 @@ jobs:
     env:
       BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
     steps:
+      - name: Check out Daily setup scripts
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: DeepEP
+          persist-credentials: false
+
       - name: Download built wheel
         uses: actions/download-artifact@v4
         with:
@@ -496,6 +504,7 @@ jobs:
           fi
           cat > "${RUNNER_TEMP}/test-sail.sh" <<'INSIDE'
           set -euo pipefail
+          bash /tmp/install_hpn.sh
           source /usr/local/PPU_SDK/envsetup.sh
           export SAILSHMEM_DIR=/tmp/sailshmem
           mkdir -p "${SAILSHMEM_DIR}"
@@ -527,6 +536,7 @@ jobs:
             -v "${GITHUB_WORKSPACE}/output/sailshmem:/workspace/sailshmem:ro" \
             -v "${GITHUB_WORKSPACE}/output/pccl:/workspace/pccl:ro" \
             -v "${RUNNER_TEMP}/test-sail.sh:/tmp/test-sail.sh:ro" \
+            -v "${GITHUB_WORKSPACE}/DeepEP/.github/xtest/daily/install_hpn.sh:/tmp/install_hpn.sh:ro" \
             -w /tmp \
             -e SAILSHMEM_ARCHIVE \
             -e PCCL_ARCHIVE \

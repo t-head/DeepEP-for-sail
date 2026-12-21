@@ -4,6 +4,9 @@
 independent workflows. Daily uses the same SAIL (Ubuntu 24.04 / Python 3.12)
 wheel recipe, public PCCL and sailSHMEM packages, and wheel import smoke.
 It builds and consumes artifacts in its own run, with no checkin dependency.
+Daily installs the same SHA-256-pinned HPN SDK 2.1.3 inside the build and
+wheel verification containers and on each hardware worker before testing.
+The base image, PPU SDK, and checkin workflow are unchanged.
 
 At 19:00 Beijing time (11:00 UTC), the workflow runs `daily` (634 cases)
 Monday through Friday and `full` (904 cases) on Saturday. Sunday has no

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# The same SDK, runtime archives and wheel as the checkin build; setup runs on every worker.
+# Setup runs on every worker; install HPN only once during worker initialization.
 set -eo pipefail
+if [[ ${1:-} == install ]]; then
+    bash "$SOURCE_DIR/DeepEP/.github/xtest/daily/install_hpn.sh"
+fi
 source /usr/local/PPU_SDK/envsetup.sh
 export SAILSHMEM_DIR=/tmp/deepep-sailshmem
 export PCCL_HOME=/tmp/deepep-pccl
