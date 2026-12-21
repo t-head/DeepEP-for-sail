@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "90f270e9acc290a8e1dedbb51be129459e0dd922",
+    "input_fingerprint": "1599ff57232ce1da97e35f56c12e40d9665888a77c705b7de6717dacb0a3ea5c",
+    "omitted_patches": [],
+    "pr_number": 43,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v2-hybrid"
+      ],
+      "reason": "Primary scope is v2-hybrid: deep_ep/include/deep_ep/impls/hybrid_dispatch.cuh changes Hybrid Dispatch write behavior by introducing architecture-gated cache-global stores for routing/metadata fields and tail copies (e.g., dispatch_store_cg calls and store_smem_warp/store_smem_warp_iter<kDispatchStoreCG>). The edits in deep_ep/include/deep_ep/common/ptx.cuh and new deep_ep/include/deep_ep/legacy/common/st_cg.cuh are supporting refactors to enable that Hybrid Dispatch policy (default path remains ordinary stores), not an independent runtime/provider/other module contract change."
+    },
+    "run_number": 147
+  },
+  "pending_run_id": 50852204696,
+  "reviewers": {
+    "v2-hybrid": 340521072
+  }
+}
