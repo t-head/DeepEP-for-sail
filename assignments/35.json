@@ -9,16 +9,14 @@
     "proposal": {
       "additional_modules": [],
       "modules": [
-        "eic",
-        "v1-low-latency"
+        "eic"
       ],
-      "reason": "Primary **eic**: `deep_ep/include/deep_ep/legacy/common/ibgda_eic_device.cuh` changes EIC-specific SQE behavior (`select_ll_paths`, `se` mask bits, `round_robin`, dispatch marker flag wiring, and `WRITE_IMM` path selection), which is provider protocol logic for path/queue posting on EIC. Secondary **v1-low-latency**: the same patch substantively changes LL dispatch/combine notification behavior (`ll_dispatch_put_flags`, `put_nbi_warp` publication policy, `notify` routing for empty/nonempty counts), altering low-latency dispatch progress and ordering semantics beyond a mechanical call-site edit."
+      "reason": "In `deep_ep/include/deep_ep/legacy/common/ibgda_eic_device.cuh`, the patch changes EIC-specific WQE construction/publication behavior (`select_ll_paths`, `write_put(..., dispatch)`, `write_write_imm(..., path_pe)`, `put_nbi_warp`, `notify`) by setting SE path-disable bits/round-robin and adjusting when batched requests are submitted and flushed. These are provider-level queue/doorbell/path-selection protocol changes inside the EIC backend for LL traffic, so `eic` is the owning module."
     },
-    "run_number": 99
+    "run_number": 103
   },
-  "pending_run_id": 50715008395,
+  "pending_run_id": 50743764956,
   "reviewers": {
-    "eic": 341353320,
-    "v1-low-latency": 341354203
+    "eic": 341353320
   }
 }
