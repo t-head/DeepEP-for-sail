@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "0a524c8606f1195c3a025b828286bc91625c6757",
+    "input_fingerprint": "bde60142680537e20744f6a09df0ade2039add5aedb45b3141198f8e26020f6b",
+    "omitted_patches": [],
+    "pr_number": 41,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-internode"
+      ],
+      "reason": "Changed `deep_ep/include/deep_ep/legacy/impls/internode_dispatch.cuh` adds `dispatch_gather_copy` and a new cached forwarding branch in `internode::dispatch` that uses warp ballot/popcount to compact matching RDMA records and copy payload/scales into NVL receive slots. This is a substantive change to Legacy normal internode dispatch behavior (RDMA+ICN forwarding path, record scan/consumption and destination tail advancement), while API/format/provider contracts remain unchanged."
+    },
+    "run_number": 114
+  },
+  "pending_run_id": 50799354265,
+  "reviewers": {
+    "v1-internode": 341341178
+  }
+}
