@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <deep_ep/legacy/common/configs.cuh>
 #include "deep_ep/common/exception.cuh"
 #include "hggc_ad.h"
@@ -31,11 +32,7 @@ struct KernelEnvCache {
     //    0: force disabled
     //    1: force enabled
     int dispatch_token_balanced;
-    // Optional overrides for the token-balanced combine launcher shape.
-    // Only consulted when combine_token_balanced==true. 0 means auto (unchanged behavior).
-    // Rationale: the default token-balanced launch uses grid=num_device_sms + blockDim=1024,
-    // which over-provisions for small num_experts (e.g. 128exp on 39-SM leaves 7 idle blocks).
-    // These envs let a user pin grid/block to reclaim occupancy.
+    // Token-balanced launch overrides (0 = automatic).
     int  combine_num_sms;
     int  combine_num_warps;
     // Force the combine kernel's num_topk fallback (the runtime-num_topk
@@ -71,7 +68,7 @@ inline const KernelEnvCache& getKernelEnvCache() {
             strtoll(disable_sub_dispatch_env ? disable_sub_dispatch_env : "0", NULL, 0) == 1,
             strtoll(disable_hgtx_env ? disable_hgtx_env : "0", NULL, 0) == 1,
             strtoll(all_warps_send_env ? all_warps_send_env : "0", NULL, 0) == 1,
-            strtoll(combine_token_balanced_env ? combine_token_balanced_env : "0", NULL, 0) == 1,
+            strtoll(combine_token_balanced_env ? combine_token_balanced_env : "1", NULL, 0) == 1,
             (dispatch_token_balanced_env && dispatch_token_balanced_env[0] != '\0')
                 ? (int)strtoll(dispatch_token_balanced_env, NULL, 0)
                 : -1,
@@ -83,6 +80,45 @@ inline const KernelEnvCache& getKernelEnvCache() {
         return c;
     }();
     return cfg;
+}
+
+// Both launchers must use the same block shape and task limits.
+inline int configureTokenBalancedCombine(bool grouped_icn, int device_sms, int experts, int ranks,
+                                         int capacity, int tokens, int hidden, int& blocks, int& warps,
+                                         int& warp_groups, int& warps_per_group, int& group_width) {
+    const auto& env = getKernelEnvCache();
+    const auto div_up = [](int n, int d) { return n / d + (n % d != 0); };
+    EP_HOST_ASSERT(env.combine_num_sms >= 0 && env.combine_num_warps >= 0 &&
+                   "DEEPEP_COMBINE_NUM_SMS and DEEPEP_COMBINE_NUM_WARPS must be nonnegative");
+    warps = env.combine_num_warps > 0 ? env.combine_num_warps : (grouped_icn ? 16 : 32);
+    EP_HOST_ASSERT(warps <= 32);
+    group_width = 1;
+    if (!grouped_icn) {
+        // One warp per completion flag and one lane per prefix-sum entry.
+        blocks = env.combine_num_sms > 0 ? env.combine_num_sms : device_sms;
+        const int tasks = div_up(experts, blocks);
+        EP_HOST_ASSERT(tasks <= WARP_SIZE && tasks <= warps &&
+                       "Token-balanced combine needs one warp per expert task");
+        warp_groups = std::min(tasks, 15);
+        warps_per_group = 1;
+        return blocks * WARP_SIZE;
+    }
+
+    // Group heads index remote completion flags. Use only dimensions shared by all ranks.
+    const int local = experts / ranks;
+    const int target_groups = std::max(4, div_up(capacity, 8));
+    group_width = std::clamp(div_up(local, target_groups), 4, WARP_SIZE);
+
+    // Size the local grid for group sends and independent reduction columns.
+    const int send = ranks * div_up(local, group_width);
+    const int64_t recv = int64_t(tokens) * div_up(hidden, 256 * warps);
+    const int budget = device_sms * std::min(2, 32 / warps);
+    blocks = env.combine_num_sms > 0 ? env.combine_num_sms : static_cast<int>(std::min<int64_t>(budget, send + recv));
+    EP_HOST_ASSERT(blocks > 0 && blocks <= budget &&
+                   "DEEPEP_COMBINE_NUM_SMS exceeds the grouped combine budget for DEEPEP_COMBINE_NUM_WARPS");
+    warp_groups = 1;
+    warps_per_group = warps;
+    return experts;
 }
 
 // TODO: runtime do not support hggcLaunchKernelExAD yet, munally workaround here

@@ -337,6 +337,8 @@ public:
         // must wait previous kernel profling done, or it will crash
         hggcDeviceSynchronize();
         if (enable) {
+            // Rewind all records, including inactive CTAs and accumulated stages.
+            HGGC_CHECK(hggcMemset(profiler_times_gpu, 0, MAX_RECORD_NUM * loop_size));
             data[0] = reinterpret_cast<uintptr_t>(profiler_times_gpu);
             data[1] = (uintptr_t)loop_size; // step_size
             data[2] = (uintptr_t)0; // launch_count
