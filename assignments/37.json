@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "d517739c4a795bb973cea15c2ab90f258d401260",
+    "input_fingerprint": "f85e2ba66570666814d5199b3f72103e21a9d10584fa4d77d59f820453a17e44",
+    "omitted_patches": [],
+    "pr_number": 37,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-internode"
+      ],
+      "reason": "In deep_ep/include/deep_ep/legacy/impls/internode_combine.cuh, the internode combine NVL-send path is changed to reserve contiguous ring slots once, split wraparound spans, and issue batched RemoteBulkCopy plus batched src_meta/topk_weights writes, then advance token_start_idx/cached_channel_tail_idx by chunk size. This is a substantive change to Legacy normal internode combine data-movement/layout progression logic (not a provider-specific EIC/SNIC protocol change), so v1-internode is the owning module."
+    },
+    "run_number": 102
+  },
+  "pending_run_id": 50743276645,
+  "reviewers": {
+    "v1-internode": 341355176
+  }
+}
