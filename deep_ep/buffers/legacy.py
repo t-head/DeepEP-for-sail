@@ -910,9 +910,9 @@ class Buffer:
                 but **without actually receiving the data**. You must call the received hook to make sure the data's arrival.
                 If you do not set this flag, the kernel will ensure the data's arrival.
             out: the in-place output tensor, if set, the kernel will write the result to this tensor and return it directly.
-            combine_wait_recv_cost_stats: a cumulative time spent waiting to receive each token tensor for statistics,
-                which should have shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
-                This is useful for detecting and pre-cisely localizing slow anomalies.
+            combine_wait_recv_cost_stats: cumulative wait cycles per source rank, a `torch.int64` tensor
+                of shape `[num_ranks]`. Grouped BF16 ICN records each group once before the
+                statistics worker starts reducing rows.
             use_fp8: whether to enable FP8 casting, with this, the transmitted data will be a tuple of FP8 tensor and scaling factors.
             round_scale: whether round the scaling factors into power of 2.
             use_int8: whether to enable Int8 casting, with this, the transmitted data will be a tuple of Int8 tensor and scaling factors.
