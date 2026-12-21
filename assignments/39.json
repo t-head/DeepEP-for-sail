@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "76ece0284cdfaf42b9bc9b3980974de4981e3b6d",
+    "input_fingerprint": "b7dfff88470fb329b9b09c70ec89ca9de403f6cec2838fc5362a01907f69e0b3",
+    "omitted_patches": [],
+    "pr_number": 39,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "**ci**: `.github/workflows/checkin.yml` changes M890P checkin job environment setup by switching `PIP_INDEX_URL` for `pip install nvtx` from an internal Artifactory URL to Aliyun mirror, which is a CI execution-environment/dependency-install orchestration change confined to a GitHub workflow."
+    },
+    "run_number": 112
+  },
+  "pending_run_id": 50782770273,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
