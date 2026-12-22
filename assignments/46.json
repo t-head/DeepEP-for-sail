@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "4daa48eab738f9400974abeab18cc63523fd2606",
+    "input_fingerprint": "4286e08d78081030b65694d35df47042bf73da753edad60ccb3fb5a63a2a8a95",
+    "omitted_patches": [],
+    "pr_number": 46,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v1-internode"
+      ],
+      "reason": "**v1-internode** is the owning scope because `deep_ep/include/deep_ep/legacy/impls/internode_combine.cuh` changes the internode combine NVL sender path: the `src_meta` copy into `nvl_channel_src_meta` is now gated to `__HGGC_ARCH__ == 100`, altering normal-mode internode NVL ring write behavior/performance while keeping the same combine layout and dispatch contract."
+    },
+    "run_number": 162
+  },
+  "pending_run_id": 51050165352,
+  "reviewers": {
+    "v1-internode": 340521072
+  }
+}
