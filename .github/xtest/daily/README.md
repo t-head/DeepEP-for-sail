@@ -70,13 +70,22 @@ metric without samples from any expected node is marked incomplete and is not
 published as an all-node average. Benchmark or performance collection failure
 fails the shard, with the result snapshot retained for diagnostics.
 
+Daily stores its files under `/wl_nas/github/comm/<run_id>-<run_attempt>`
+using the CPU runner's existing `/wl_nas` mount. Before allocation,
+`stage-selection` creates the run directory and publishes the case selection.
+The workflow explicitly mounts only that run directory read-write at
+`/mnt/wl_nas/github/comm/<run_id>-<run_attempt>` on every PPU worker; workers
+check the mount and the selection before setup. The shared `cluster-run`
+action still manages its own source staging and runtime directories. NAS
+collectors must be configured to read the new Daily root; older runs are not moved.
+
 Inside the run's NAS directory, `deepep-daily-results/<group>/summary.json`
 contains uploadable per-case means, units, sample and node counts, statuses,
 and build/definition digests. The runner verifies the NAS report without
 printing or publishing performance data in GitHub Actions. No direct QG/ES
 upload is performed. Raw benchmark logs are private under
 `deepep-daily-raw/<group>/node-XX/`, with node 00 belonging to the master.
-Scheduler logs remain separate and private.
+Scheduler logs remain separate and private under `deepep-daily/<group>/scheduler/`.
 
 Before scheduling hardware, `stage-selection` freezes the prepared matrix and
 its ordered Case identities under

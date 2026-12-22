@@ -608,9 +608,9 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
-          root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          # cluster-run grants cross-runner write access only when it creates the run root.
-          # Stage-selection creates it first; keep the digest tree read-only to other UIDs.
+          nas=/wl_nas/github/comm
+          bash DeepEP/.github/xtest/daily/check_nas_mount.sh cpu "$nas"
+          root="$nas/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           mkdir -p "$root" "$root/deepep-daily-results"
           # The NAS reader can traverse these roots; different worker UIDs can
           # create their own shard directories without replacing other shards.
@@ -681,6 +681,14 @@ jobs:
             apt-get install -y --no-install-recommends python3
           fi
 
+      - name: Verify the run-owned NAS directory before hardware allocation
+        run: |
+          set -euo pipefail
+          nas=/wl_nas/github/comm
+          bash DeepEP/.github/xtest/daily/check_nas_mount.sh cpu "$nas"
+          root="$nas/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          test -s "$root/cache/case-groups/$GROUPS_SHA256/selection.json"
+
       - name: Run hardware shard
         uses: t-head/ci-infra/cluster-run@main
         with:
@@ -695,17 +703,23 @@ jobs:
           namespace: ppu-sched
           timeout_minutes: 1440
           dmesg_policy: never
-          log_dir: /wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}/deepep-daily/${{ matrix.id }}/scheduler
+          log_dir: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/deepep-daily/${{ matrix.id }}/scheduler
           container_options: |
             privileged: true
             host_network: true
             dns_policy: ClusterFirstWithHostNet
-          host_volumes: /dev/infiniband:/dev/infiniband
+          host_volumes: >-
+            /dev/infiniband:/dev/infiniband,
+            /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:rw
           setup_command: |
+            set -e
+            root="/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}"
+            bash "$SOURCE_DIR/DeepEP/.github/xtest/daily/check_nas_mount.sh" worker "$root"
+            test -s "$root/cache/case-groups/$GROUPS_SHA256/selection.json"
             source "$SOURCE_DIR/DeepEP/.github/xtest/daily/setup_worker.sh" install
           command: |
             set -euo pipefail
-            root="/mnt/wl_nas/devops/${{ github.run_id }}-${{ github.run_attempt }}"
+            root="/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}"
             result_dir="$root/deepep-daily-results/$DAILY_GROUP"
             logs="$root/deepep-daily-raw/$DAILY_GROUP"
             python3 -B "$SOURCE_DIR/DeepEP/.github/xtest/daily/run_cases.py" group \
@@ -715,7 +729,9 @@ jobs:
       - name: Verify the aggregated result is readable on NAS
         run: |
           set -euo pipefail
-          root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          nas=/wl_nas/github/comm
+          bash DeepEP/.github/xtest/daily/check_nas_mount.sh cpu "$nas"
+          root="$nas/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           python3 -B DeepEP/.github/xtest/daily/run_cases.py reconcile \
             "$root/cache/case-groups" "$GROUPS_SHA256" "$root/deepep-daily-results" --group "$DAILY_GROUP"
 
@@ -750,7 +766,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          root="/wl_nas/devops/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          nas=/wl_nas/github/comm
+          bash DeepEP/.github/xtest/daily/check_nas_mount.sh cpu "$nas"
+          root="$nas/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           python3 -B DeepEP/.github/xtest/daily/run_cases.py reconcile \
             "$root/cache/case-groups" "$GROUPS_SHA256" "$root/deepep-daily-results" \
             --output "$root/deepep-daily-reconciliation.json"
