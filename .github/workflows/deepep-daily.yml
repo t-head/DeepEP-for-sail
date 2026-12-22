@@ -46,7 +46,6 @@ jobs:
       build_version: ${{ steps.run-metadata.outputs.version }}
       daily_profile: ${{ steps.mode.outputs.profile }}
       daily_matrix: ${{ steps.daily-inputs.outputs.matrix }}
-      source_repository: ${{ github.repository }}
       source_sha: ${{ github.sha }}
       pccl_version: ${{ steps.runtimes.outputs.pccl_version }}
       pccl_url: ${{ steps.runtimes.outputs.pccl_url }}
@@ -274,8 +273,7 @@ jobs:
       - name: Check out source
         uses: actions/checkout@v4
         with:
-          repository: ${{ needs.prepare.outputs.source_repository }}
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           path: DeepEP
           persist-credentials: false
@@ -469,7 +467,7 @@ jobs:
       - name: Check out Daily setup scripts
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           path: DeepEP
           persist-credentials: false
 
@@ -590,7 +588,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           path: DeepEP
           persist-credentials: false
       - name: Ensure Python is available in the NAS reader
@@ -647,7 +645,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           path: DeepEP
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -750,7 +748,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
+          ref: ${{ github.sha }}
           path: DeepEP
           persist-credentials: false
       - name: Ensure Python is available in the NAS reader
