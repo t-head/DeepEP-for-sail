@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "0bcbef67312b187d42203b959b35a13fc8580b08",
+    "input_fingerprint": "bd047600a478eb953544b9ed25f0c078457be93cddc0c95b8aa89eecba08fe9b",
+    "omitted_patches": [],
+    "pr_number": 45,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Changes are CI/CD orchestration and CI support only: new `.github/workflows/deepep-daily.yml` adds scheduled/manual nightly-daily build/test/publish pipelines, `.github/workflows/checkin.yml` is updated to publish wheel metadata/artifacts, and new `.github/xtest/daily/*` plus `.github/scripts/deepep_artifact_metadata.py` implement workflow-side test sharding, NAS reconciliation, and artifact property generation under `.github` without modifying DeepEP runtime/provider/communication implementation."
+    },
+    "run_number": 161
+  },
+  "pending_run_id": 51038155385,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
