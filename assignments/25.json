@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "5cdac7f0d73480eb8c5b8b2d1cc5398d7e106d2b",
+    "input_fingerprint": "18553b478fabce06f97bdb42b553219c073283ac4fb1c39a0ff36229756465ee",
+    "omitted_patches": [],
+    "pr_number": 25,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Changes are centered on CI/CD orchestration in `.github`: new workflow `.github/workflows/deepep-daily.yml`, major pipeline updates in `.github/workflows/checkin.yml`, and publication helper `.github/scripts/deepep_artifact_metadata.py` alter build/test/publish job flow, scheduling, artifacts, and run gating. Supporting Daily infrastructure under `.github/xtest/daily/` (runner scripts, shard/matrix generation in `run_cases.py`, performance aggregation, exported case-plan JSONs, and workflow-facing tests/docs) is tied to workflow execution and hardware test automation rather than library/provider/runtime implementation changes."
+    },
+    "run_number": 160
+  },
+  "pending_run_id": 51036634407,
+  "reviewers": {
+    "ci": 333302477
+  }
+}
