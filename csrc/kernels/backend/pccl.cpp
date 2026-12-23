@@ -16,7 +16,6 @@
 #include "api.cuh"
 #include "../../utils/system.hpp"
 
-
 namespace deep_ep::pccl {
 
 pybind11::bytearray get_local_unique_id() {
