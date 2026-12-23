@@ -26,7 +26,7 @@ public:
         bool is_cached_dispatch;
         uint8_t scale_layout;  // MXFP4_COL_MAJOR_LAYOUT => uint16_t, else float
 
-        // Runtime kernel parameters (matches `dispatch` kernel signature in internode.cu)
+        // Runtime kernel parameters
         void* recv_x;          // int4*
         void* recv_x_scales;
         int64_t* recv_topk_idx;
@@ -106,7 +106,7 @@ static void __instantiate_kernel() {{
         set_dispatch_strategy(kernel, &dispatch_config);
 
         // Build PPU-specific launch config (HGlaunchConfigAD) — internode dispatch uses
-        // plain SETUP_LAUNCH_CONFIG (cooperative + yield only, no sched_preference)
+        // Cooperative launch with yield only, no scheduling preference.
         auto& env_cache = getKernelEnvCache();
         HGlaunchConfigAD config = {
             static_cast<unsigned>(la.grid_dim.first), 1, 1,
@@ -203,9 +203,9 @@ public:
         bool low_latency_mode;
         bool use_aiu;
         // dtype is hard-coded as ppu_bfloat16; combine host function asserts type == HGGC_R_16BF.
-        // kNumCombineForwarderWarps is hard-coded as 22 (matches AOT host function).
+        // kNumCombineForwarderWarps is hard-coded as 22.
 
-        // Runtime kernel parameters (matches `combine` kernel signature in internode.cu)
+        // Runtime kernel parameters
         void* combined_x;            // int4*
         float* combined_topk_weights;
         const bool* is_combined_token_in_rank;

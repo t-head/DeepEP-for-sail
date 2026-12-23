@@ -145,12 +145,7 @@ if __name__ == '__main__':
 
     # Build-time communication backend selection for the legacy internode path:
     # exactly one of sailSHMEM / PCCL GIN.
-    #  - Every internode dispatch/combine/notify kernel is templated on the backend,
-    #    so building both doubles the AOT instantiations (compile time, wheel size).
-    #  - Only the selected backend's headers and libraries are pulled in, so a
-    #    sailSHMEM build needs no PCCL at all (GIN requires a very recent PCCL that
-    #    exposes pcclGin / pcclDevComm / pcclWindow), and symmetrically a GIN build
-    #    needs no sailSHMEM.
+    # Each backend needs only its own headers and libraries.
     # `deep_ep.Buffer` defaults to whatever is compiled here and rejects the other.
     legacy_backend = os.getenv('DEEPEP_BACKEND', 'sailshmem')
     assert legacy_backend in ('sailshmem', 'pccl_gin'), \
@@ -197,44 +192,19 @@ if __name__ == '__main__':
     need_pccl = use_gin or build_v2
     cxx_flags = ['-O3', '-Wno-deprecated-declarations', '-Wno-unused-variable',
                  '-Wno-sign-compare', '-Wno-reorder', '-Wno-attributes']
-    hgcc_flags = ['-O3', '-dopt', '3', '-Xcompiler', '-O3', '-rdc=true']
     compat_header = Path(torch.__file__).resolve().parent / '.ppu_compat' / 'compatible_wrapper.h'
     if getattr(torch.version, 'sail', None) is not None and compat_header.is_file():
         cxx_flags.extend(['-include', str(compat_header)])
     if use_gin:
         cxx_flags.append('-DDEEPEP_LEGACY_BACKEND_GIN')
-        hgcc_flags.append('-DDEEPEP_LEGACY_BACKEND_GIN')
     if build_v2:
         # Gates every elastic (v2) translation unit, the `deep_ep::pccl` host API in
         # `kernels/backend/api.cuh` and the v2 pybind registrations, so that a build
         # without a usable pccl never reaches for <pccl.h>.
         cxx_flags.append('-DDEEPEP_ENABLE_V2')
-        hgcc_flags.append('-DDEEPEP_ENABLE_V2')
 
+    # The wheel ships kernel headers. The extension contains only host code.
     sources = ['csrc/python_api.cpp',
-               'csrc/kernels/legacy/intranode_aot.cu', 'csrc/kernels/legacy/internode_aot.cu',
-               'csrc/kernels/legacy/internode_ll_aot.cu',
-               # The internode_ll dispatch and per-num_topk combine template
-               # families live in their own translation units so ninja compiles
-               # them concurrently. Instantiated from a single .cu they serialize
-               # inside one hgcc invocation and dominate the wheel build wall
-               # clock, no matter how many cores the builder has.
-               'csrc/kernels/legacy/internode_ll_dispatch_aot.cu',
-               # Dispatch send mapping: one warp per top-k slot (above) and the
-               # warp-strided fallback for geometries with fewer warps than
-               # top-k slots (below). Two objects for the same reason as the
-               # combine num_topk split; each instantiates the whole
-               # hidden x quant_size family.
-               'csrc/kernels/legacy/internode_ll_dispatch_aot_multislot.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk4.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk6.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk7.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk8.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk10.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk11.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk16.cu',
-               # num_topk fallback (kNumTopk == 0, runtime num_topk).
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk_dynamic.cu',
                'csrc/kernels/legacy/internode_ll_jit_host.cpp',
                'csrc/kernels/legacy/intranode_jit_host.cpp',
                'csrc/kernels/legacy/internode_jit_host.cpp']
@@ -251,7 +221,6 @@ if __name__ == '__main__':
     sdk_home = Path(sdk_dir if build_mode == 'sdk' else output_dir)
     if (sdk_home / 'include/sail/cooperative_groups.h').is_file():
         cxx_flags.append('-DDEEPEP_USE_SDK_2V3')
-        hgcc_flags.append('-DDEEPEP_USE_SDK_2V3')
     include_dirs = [f'{current_dir}/third-party/fmt/include', 'csrc/legacy', f'{current_dir}/csrc/',
                     f'{current_dir}/csrc/kernels/legacy', f'{current_dir}/deep_ep/include']
     library_dirs = []
@@ -270,82 +239,28 @@ if __name__ == '__main__':
     # Release mode: suppress file/function name string leakage
     if int(os.environ.get('DEEPEP_RELEASE', os.environ.get('DEEPEP_STRIP', '1'))):
         cxx_flags.extend([f'-ffile-prefix-map={current_dir}=.'])
-        hgcc_flags.extend(['-Xcompiler', f'-ffile-prefix-map={current_dir}=.'])
-
-    # Disable aggressive PTX instructions
-    if int(os.getenv('DISABLE_AGGRESSIVE_PTX_INSTRS', '1')):
-        cxx_flags.append('-DDISABLE_AGGRESSIVE_PTX_INSTRS')
-        hgcc_flags.append('-DDISABLE_AGGRESSIVE_PTX_INSTRS')
 
     # Bypass rdma token traffic
     if int(os.getenv('BYPASS_RDMA', '0')):
         cxx_flags.append('-DBYPASS_RDMA')
-        hgcc_flags.append('-DBYPASS_RDMA')
 
     # Bypass icn token traffic
     if int(os.getenv('BYPASS_ICN', '0')):
         cxx_flags.append('-DBYPASS_ICN')
-        hgcc_flags.append('-DBYPASS_ICN')
 
-    # Build-time switch: when DEEPEP_DISABLE_AOT=1, skip all heavy AOT template
-    # instantiations (dispatch_aot/combine_aot) for intranode, internode, and
-    # internode_ll kernels.  The lightweight helpers (barrier, notify_dispatch,
-    # cached_notify, get_dispatch_layout, clean_low_latency_buffer, etc.) are
-    # always compiled.  At runtime the JIT path is used unconditionally.
-    # This reduces compile time from ~460s to ~63s and whl size from 138M to 91M.
-    if int(os.getenv('DEEPEP_DISABLE_AOT', '1')):
-        cxx_flags.append('-DDEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE')
-        hgcc_flags.append('-DDEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE')
-
-    ppu_archs = os.environ.get('DEEPEP_PPU_ARCHS', 'ppu001,ppu0015')
-    if ppu_archs not in ('ppu001', 'ppu0015', 'ppu001,ppu0015'):
-        raise ValueError(
-            f'Unsupported DEEPEP_PPU_ARCHS={ppu_archs!r}; expected one of '
-            'ppu001, ppu0015, or ppu001,ppu0015'
-        )
-
-    multi_arch = ppu_archs == 'ppu001,ppu0015'
-    requested_multi_arch = os.environ.get('DEEPEP_MULTI_ARCH_COMPILE')
-    expected_multi_arch = str(int(multi_arch))
-    if requested_multi_arch is not None and requested_multi_arch != expected_multi_arch:
-        raise ValueError(
-            f'Inconsistent architecture settings: DEEPEP_PPU_ARCHS={ppu_archs!r} '
-            f'requires DEEPEP_MULTI_ARCH_COMPILE={expected_multi_arch}, '
-            f'got {requested_multi_arch}'
-        )
-
-    print(f'PPU architectures: {ppu_archs}')
-    arch_flags = {
-        'ppu001,ppu0015': ['-arch=ppu_10', '-arch=ppu_15'],
-        'ppu001': ['-arch=ppu_10'],
-        'ppu0015': ['-arch=ppu_15'],
-    }[ppu_archs]
-    hgcc_flags.extend(arch_flags)
-    if multi_arch:
-        hgcc_flags.extend(['-t', '0'])
-    hgcc_dlink = ['-dlink', '-Xhgfatbin=--compress-all', *arch_flags]
-    if not use_gin:
-        hgcc_dlink.extend([f'-L{sailshmem_dir}/lib', '-lsailshmem_device'])
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    linker_script = os.path.join(script_dir,"exports.map")
-    # Keep large relocatable PPU code after Host data to avoid PC-relative
-    # relocation overflow. Apply only to the Host link, not hgcc_dlink.
-    host_link_script = os.path.join(script_dir, 'hggc_host_link.ld')
+    linker_script = os.path.join(current_dir, 'exports.map')
     # NOTES: `-lmlx5` stays unconditional -- it is a system verbs library, not part of
     # sailSHMEM, and is simply unreferenced when the ibgda path is compiled out.
-    extra_link_args = ([] if use_gin else ['-l:libsailshmem_host.so', '-l:libsailshmem_device.a']) + \
+    extra_link_args = ([] if use_gin else ['-l:libsailshmem_host.so']) + \
                       ['-lmlx5', '-lhgml', '-lhg_wrapper', '-lhggc_wrapper',
                        '-ltorch_cuda', '-lc10_cuda', '-Wl,-rpath,$ORIGIN',
-                       f'-Wl,-version-script={linker_script}',
-                       f'-Wl,-T,{host_link_script}']
+                       f'-Wl,-version-script={linker_script}']
     if need_pccl:
         # Both the legacy GIN backend and elastic (v2) resolve their device-comm
         # symbols out of the pccl artifact.
         extra_link_args.extend(['-l:libpccl.so', f'-Wl,-rpath,{pccl_root_dir}/lib'])
     extra_compile_args = {
         'cxx': cxx_flags,
-        'nvcc': hgcc_flags,
-        'nvcc_dlink': hgcc_dlink
     }
 
     # noinspection PyBroadException
@@ -381,7 +296,7 @@ if __name__ == '__main__':
                 include_dirs=include_dirs,
                 library_dirs=library_dirs,
                 sources=sources,
-                depends=['exports.map', 'hggc_host_link.ld'],
+                depends=['exports.map'],
                 extra_compile_args=extra_compile_args,
                 extra_link_args=extra_link_args
             )

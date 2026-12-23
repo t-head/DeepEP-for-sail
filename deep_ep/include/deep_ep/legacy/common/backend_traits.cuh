@@ -10,11 +10,8 @@
 //
 // The backend is picked at BUILD time, never both: `setup.py` turns
 // DEEPEP_BACKEND=pccl_gin into `-DDEEPEP_LEGACY_BACKEND_GIN`, otherwise
-// sailSHMEM is compiled. Only the selected backend's traits are declared, so
-// only its kernels can be instantiated -- compiling both doubles every AOT
-// dispatch/combine/notify instantiation of the internode / internode_ll paths
-// (compile time and .so size). `jit::Compiler` forwards the same macro so
-// JIT-generated kernels select the identical backend.
+// sailSHMEM is compiled. The JIT compiler forwards the same selection to
+// device code so that kernel arguments use the host's backend handle.
 //
 // Design:
 //   - Handle: lightweight data passed from host into the kernel.
@@ -471,7 +468,7 @@ struct PcclGinBackend {
 // ============================================================================
 // The backend compiled into this binary
 // ============================================================================
-// Every launcher (AOT and JIT) goes through `ActiveBackend` instead of naming a
+// Every launcher goes through `ActiveBackend` instead of naming a
 // concrete backend, so a build only ever instantiates one of the two.
 // `kCompiledBackendKind` mirrors `LegacyBackendKind` in kernels/legacy/backend.cuh
 // and the `backend_kind` integer Python passes to the `Buffer` constructor;

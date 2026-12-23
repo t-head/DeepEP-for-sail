@@ -2,10 +2,6 @@
 // This file is compiled by the host compiler (not HGCC device compilation)
 // to avoid conflicts between ATen/PyTorch headers and sailSHMEM device headers.
 
-#include <cctype>
-#include <cstdlib>
-#include <fstream>
-#include <sstream>
 #include <string>
 
 #include "hgtx3.hpp"
@@ -15,7 +11,6 @@
 #include <deep_ep/legacy/common/configs.cuh>
 #include "internode_ll_jit.hpp"
 #include "api.cuh"
-#include "internode_ll_dispatch_aot.cuh"
 
 namespace deep_ep::legacy {
 namespace internode_ll {
@@ -170,7 +165,87 @@ void dispatch_direct(void* packed_recv_x, void* packed_recv_x_scales,
     }
 }
 
-void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
+// Count of usable named barriers: barrier 0 is reserved for
+// __syncthreads(), leaving ids 1..15 for per-warp-group syncs in non-TB mode.
+constexpr int kNumMaxNamedBarrierGroups = 15;
+
+struct DispatchLaunchGeometry {
+    int num_device_sms;       // effective count; doubled when the warp budget is halved
+    int num_warp_groups;
+    int num_warps_per_group;
+    int num_warps;
+    int num_sms;
+    // Expert capacity is a property of the device, not a hard-coded constant: the
+    // kernel is launched cooperatively with num_sms co-resident blocks, each of
+    // which can host at most one warp group per usable named barrier.
+    int max_supported_experts;
+};
+
+inline DispatchLaunchGeometry dispatch_launch_geometry(int num_experts, int num_tokens,
+                                                      int num_device_sms, int device_capability,
+                                                      bool token_balanced, int num_topk,
+                                                      int num_ranks, bool icn_only) {
+    if (token_balanced) {
+        // Token-balanced receive uses CTA barriers rather than per-group named barriers,
+        // so one CTA can serve up to WARP_SIZE (32) tasks on any architecture.
+        // On architectures supporting 2 co-resident 16-warp CTAs/SM (device_capability >= 89),
+        // split each SM into 2 CTAs when concurrency benefits (more tokens or ranks than SMs,
+        // or multi-node RDMA where smaller per-CTA wait sets reduce head-of-line blocking),
+        // provided each CTA fits its tasks and single-slot top-k warps (leaving at least one
+        // spare warp for next-token quantization overlap when a CTA handles multiple tokens).
+        constexpr int kNumWarps = 32;
+        constexpr int kHalfWarps = kNumWarps / 2;
+        if (device_capability >= 89) {
+            const int half_eff_sms = num_device_sms * 2;
+            const int half_groups = ceil_div(num_experts, half_eff_sms);
+            // Split each SM into 2 x 16-warp CTAs when there are multiple tokens per SM,
+            // when num_ranks exceeds 2x SMs (num_ranks > half_eff_sms),
+            // or on multi-node RDMA where smaller per-CTA QP wait sets reduce arrival skew.
+            const bool want_more_ctas = (num_tokens > num_device_sms) or
+                                        (num_ranks > half_eff_sms) or
+                                        (not icn_only);
+            const bool needs_spare_quant_warp = (num_tokens > half_eff_sms);
+            const bool topk_fits = needs_spare_quant_warp ? (num_topk < kHalfWarps)
+                                                          : (num_topk <= kHalfWarps);
+            if (want_more_ctas and topk_fits and half_groups <= kHalfWarps) {
+                return {half_eff_sms, half_groups, 1, kHalfWarps, half_eff_sms, half_eff_sms * kHalfWarps};
+            }
+        }
+        return {num_device_sms, ceil_div(num_experts, num_device_sms),
+                1, kNumWarps, num_device_sms, num_device_sms * kNumWarps};
+    }
+    // Count of usable PTX named barriers: barrier 0 is reserved for
+    // __syncthreads(), leaving ids 1..15 for the per-warp-group syncs.
+    constexpr int kNumMaxWarpGroups = kNumMaxNamedBarrierGroups;
+
+    int max_warps = 32;
+    auto fits_experts = [&](int eff_sms, int warps) {
+        const int g = ceil_div(num_experts, eff_sms);
+        if (g > kNumMaxWarpGroups) return false;
+        if (warps / g < 1) return false;
+        return ceil_div(num_experts, g) <= eff_sms;
+    };
+    const bool want_half = (num_tokens > num_device_sms and device_capability >= 89);
+    const bool need_half = not fits_experts(num_device_sms, max_warps);
+    const bool half_warps = ((want_half or need_half)
+                          and device_capability >= 89
+                          and fits_experts(num_device_sms * 2, max_warps / 2));
+    if (half_warps) {
+        max_warps /= 2;
+        num_device_sms *= 2;
+    }
+
+    DispatchLaunchGeometry geo{};
+    geo.num_device_sms = num_device_sms;
+    geo.num_warp_groups = std::min(ceil_div(num_experts, num_device_sms), kNumMaxWarpGroups);
+    geo.num_warps_per_group = geo.num_warp_groups > 0 ? max_warps / geo.num_warp_groups : 0;
+    geo.num_warps = geo.num_warp_groups * geo.num_warps_per_group;
+    geo.num_sms = geo.num_warp_groups > 0 ? ceil_div(num_experts, geo.num_warp_groups) : 0;
+    geo.max_supported_experts = num_device_sms * kNumMaxWarpGroups;
+    return geo;
+}
+
+void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
               int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
               int* packed_recv_count,
               int* cumulative_local_expert_recv_stats,
@@ -300,7 +375,7 @@ void dispatch_jit(void* packed_recv_x, void* packed_recv_x_scales,
     }
 }
 
-void combine_jit(void* combined_x,
+void combine(void* combined_x,
              void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
              const void* x, const int64_t* topk_idx, const float* topk_weights,
              const int64_t* src_info, const int64_t* layout_range,
@@ -324,8 +399,7 @@ void combine_jit(void* combined_x,
 
     constexpr int kNumBlocksPerSm = 1;
     // Bound of the shared, local-expert-indexed prefix-sum array in the overlap
-    // combine kernel; must match the twin definition in the AOT launcher
-    // (internode_ll_combine_aot_impl.cuh), which passes it as the kernel's `kSmemMaxLocalExperts`
+    // combine kernel. This is passed as the kernel's `kSmemMaxLocalExperts`
     // template argument. It is NOT a cap on `num_experts`, and only the overlap
     // branch below turns it into a capacity (`* num_ranks`); the kernel re-checks
     // it with EP_DEVICE_ASSERT. Deliberately local to this function so dispatch
@@ -454,7 +528,7 @@ void combine_jit(void* combined_x,
     auto atomic_clean_flag = static_cast<int*>(workspace);
     auto atomic_finish_counter_per_expert = atomic_clean_flag + 1;
     EP_HOST_ASSERT((1 + num_experts) * sizeof(int) <= NUM_WORKSPACE_BYTES);
-    // See dispatch_jit: capacity is derived from the device, not hard-coded. Unlike
+    // As in dispatch, capacity is derived from the device. Unlike
     // dispatch there is no single formula, because combine has three launch shapes.
     // For the overlap branch the value is `kNumMaxLocalExperts * num_ranks`, which
     // (integer division) already implies `num_experts / num_ranks <= kNumMaxLocalExperts`,
@@ -480,10 +554,7 @@ void combine_jit(void* combined_x,
         effective_quant_size = 0;
 
     // JIT generate, build, and launch
-    // The template num_topk is the sentinel 0 when the fallback is forced, which
-    // makes the kernel read num_topk_rt at runtime instead. JIT can specialize any
-    // num_topk, so this only exists to A/B the fallback receive path under
-    // DEEPEP_USE_JIT=1 as well.
+    // A zero template argument selects the runtime TopK path for comparison.
     LegacyCombineLLRuntime::Args args = {
         .use_fp8 = use_fp8, .use_int8 = use_int8,
         .hidden = hidden, .quant_size = effective_quant_size,
@@ -525,151 +596,6 @@ void combine_jit(void* combined_x,
     if (!env.disable_hgtx) {
         hgtxRangePop();
     }
-}
-
-// ============================================================================
-// Top-level dispatcher: route between AOT and JIT implementations.
-// AOT counterparts (dispatch_aot / combine_aot) live in internode_ll.cu and
-// are linked into the same .so when enabled. JIT is the default;
-// DEEPEP_USE_JIT=0 selects AOT when the build includes it.
-// ============================================================================
-
-#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-// Forward declarations for the AOT host launchers compiled into the same .so
-// from internode_ll.cu. They are present whenever DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-// is NOT defined at build time.
-void dispatch_aot(void* packed_recv_x, void* packed_recv_x_scales,
-                  int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
-                  int* packed_recv_count,
-                  int* cumulative_local_expert_recv_stats,
-                  int64_t* dispatch_wait_recv_cost_stats,
-                  void* rdma_recv_x, int64_t* rdma_recv_count, void* rdma_x,
-                  const void* x, const int64_t* topk_idx,
-                  int64_t* next_clean, int num_next_clean_count,
-                  int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
-                  int num_topk, int num_experts, int rank, int num_ranks,
-                  bool use_fp8, bool round_scale, bool use_ue8m0, bool use_mxfp4,
-                  void* workspace, int num_device_sms, hggcStream_t stream,
-                  int phases, bool use_int8, int quant_size,
-                  int device_capability, uintptr_t* profiler_info, int icn_use, bool mxfp4_scale_row_major);
-
-void combine_aot(void* combined_x,
-                 void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
-                 const void* x, const int64_t* topk_idx, const float* topk_weights,
-                 const int64_t* src_info, const int64_t* layout_range,
-                 bool overlap, int* packed_recv_count, int* comp_signal, int block_m, int threshold,
-                 int64_t* combine_wait_recv_cost_stats,
-                 int64_t* next_clean, int num_next_clean_count,
-                 int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
-                 int num_topk, int num_experts, int rank, int num_ranks,
-                 void* workspace, int num_device_sms, int num_sms, hggcStream_t stream,
-                 int phases, bool zero_copy, bool use_fp8, bool round_scale, bool use_int8,
-                 int quant_size, int device_capability, uintptr_t* profiler_info, int icn_use);
-#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-
-// Defaults to JIT when DEEPEP_USE_JIT is unset or empty.
-// The result is cached on first call; toggling the env var at runtime has no effect.
-// When DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE is defined at build time, the AOT
-// host launchers for dispatch/combine are not linked, so we must always take the
-// JIT path regardless of the env var.
-static bool legacy_ll_use_jit() {
-#ifdef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-    return true;
-#else
-    static const bool cached = []() {
-        const char* v = std::getenv("DEEPEP_USE_JIT");
-        if (v == nullptr || v[0] == '\0') return true;
-        // Accept "1", "true", "yes", "on" (case-insensitive); anything else (incl. "0") is false.
-        std::string s(v);
-        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return s == "1" || s == "true" || s == "yes" || s == "on";
-    }();
-    return cached;
-#endif
-}
-
-void dispatch(void* packed_recv_x, void* packed_recv_x_scales,
-              int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
-              int* packed_recv_count,
-              int* cumulative_local_expert_recv_stats,
-              int64_t* dispatch_wait_recv_cost_stats,
-              void* rdma_recv_x, int64_t* rdma_recv_count, void* rdma_x,
-              const void* x, const int64_t* topk_idx,
-              int64_t* next_clean, int num_next_clean_count,
-              int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
-              int num_topk, int num_experts, int rank, int num_ranks,
-              bool use_fp8, bool round_scale, bool use_ue8m0, bool use_mxfp4,
-              void* workspace, int num_device_sms, hggcStream_t stream,
-              int phases, bool use_int8, int quant_size,
-              int device_capability, uintptr_t* profiler_info, int icn_use, bool mxfp4_scale_row_major) {
-    if (legacy_ll_use_jit()) {
-        dispatch_jit(packed_recv_x, packed_recv_x_scales,
-                     packed_recv_src_info, packed_recv_layout_range, packed_recv_count,
-                     cumulative_local_expert_recv_stats, dispatch_wait_recv_cost_stats,
-                     rdma_recv_x, rdma_recv_count, rdma_x,
-                     x, topk_idx, next_clean, num_next_clean_count,
-                     num_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                     num_topk, num_experts, rank, num_ranks,
-                     use_fp8, round_scale, use_ue8m0, use_mxfp4,
-                     workspace, num_device_sms, stream,
-                     phases, use_int8, quant_size,
-                     device_capability, profiler_info, icn_use, mxfp4_scale_row_major);
-    }
-#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-    else {
-        dispatch_aot(packed_recv_x, packed_recv_x_scales,
-                     packed_recv_src_info, packed_recv_layout_range, packed_recv_count,
-                     cumulative_local_expert_recv_stats, dispatch_wait_recv_cost_stats,
-                     rdma_recv_x, rdma_recv_count, rdma_x,
-                     x, topk_idx, next_clean, num_next_clean_count,
-                     num_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                     num_topk, num_experts, rank, num_ranks,
-                     use_fp8, round_scale, use_ue8m0, use_mxfp4,
-                     workspace, num_device_sms, stream,
-                     phases, use_int8, quant_size,
-                     device_capability, profiler_info, icn_use, mxfp4_scale_row_major);
-    }
-#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-}
-
-void combine(void* combined_x,
-             void* rdma_recv_x, int64_t* rdma_recv_flag, void* rdma_send_x,
-             const void* x, const int64_t* topk_idx, const float* topk_weights,
-             const int64_t* src_info, const int64_t* layout_range,
-             bool overlap, int* packed_recv_count, int* comp_signal, int block_m, int threshold,
-             int64_t* combine_wait_recv_cost_stats,
-             int64_t* next_clean, int num_next_clean_count,
-             int num_combined_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
-             int num_topk, int num_experts, int rank, int num_ranks,
-             void* workspace, int num_device_sms, int num_sms, hggcStream_t stream,
-             int phases, bool zero_copy, bool use_fp8, bool round_scale, bool use_int8,
-             int quant_size, int device_capability, uintptr_t* profiler_info, int icn_use) {
-    if (legacy_ll_use_jit()) {
-        combine_jit(combined_x, rdma_recv_x, rdma_recv_flag, rdma_send_x,
-                    x, topk_idx, topk_weights, src_info, layout_range,
-                    overlap, packed_recv_count, comp_signal, block_m, threshold,
-                    combine_wait_recv_cost_stats,
-                    next_clean, num_next_clean_count,
-                    num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                    num_topk, num_experts, rank, num_ranks,
-                    workspace, num_device_sms, num_sms, stream,
-                    phases, zero_copy, use_fp8, round_scale, use_int8,
-                    quant_size, device_capability, profiler_info, icn_use);
-    }
-#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-    else {
-        combine_aot(combined_x, rdma_recv_x, rdma_recv_flag, rdma_send_x,
-                    x, topk_idx, topk_weights, src_info, layout_range,
-                    overlap, packed_recv_count, comp_signal, block_m, threshold,
-                    combine_wait_recv_cost_stats,
-                    next_clean, num_next_clean_count,
-                    num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
-                    num_topk, num_experts, rank, num_ranks,
-                    workspace, num_device_sms, num_sms, stream,
-                    phases, zero_copy, use_fp8, round_scale, use_int8,
-                    quant_size, device_capability, profiler_info, icn_use);
-    }
-#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
 }
 
 } // namespace internode_ll

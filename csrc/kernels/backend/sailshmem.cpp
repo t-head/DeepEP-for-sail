@@ -38,7 +38,8 @@ int init(const std::vector<uint8_t> &root_unique_id_val,
     nvshmemx_init_attr_t attr;
     std::memcpy(&root_unique_id, root_unique_id_val.data(), sizeof(nvshmemx_uniqueid_t));
     nvshmemx_set_attr_uniqueid_args(rank, num_ranks, &root_unique_id, &attr);
-    nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr);
+    // Each JIT module registers its own device state via nvshmemx_hglibrary_init.
+    EP_HOST_ASSERT(nvshmemx_hostlib_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr) == 0);
 
     // Create sub-RDMA teams
     // NOTES: if `num_ranks <= NUM_MAX_NVL_PEERS` then only low-latency kernels are used
@@ -118,7 +119,7 @@ void finalize() {
         nvshmem_team_destroy(cpu_rdma_team);
         cpu_rdma_team = NVSHMEM_TEAM_INVALID;
     }
-    nvshmem_finalize();
+    nvshmemx_hostlib_finalize();
 }
 
 }  // namespace deep_ep::sailshmem

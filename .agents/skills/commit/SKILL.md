@@ -53,7 +53,7 @@ When analyzing `git diff`, generate the title and body as follows:
 
 1. **Title**:
    - Keep it concise, preferably within 50 characters, and describe the core change with an imperative verb: Add / Fix / Refactor / Remove / Update / Validate / Simplify.
-   - For DeepEP, name the affected area: communication, buffers, dispatch/combine, low-latency kernels, JIT/AOT, transport providers, quantization, or configuration.
+   - For DeepEP, name the affected area: communication, buffers, dispatch/combine, low-latency kernels, JIT, transport providers, quantization, or configuration.
 
 2. **Body**:
    - Inspect the changed functions, classes, and methods to summarize the intent, not to restate the diff.

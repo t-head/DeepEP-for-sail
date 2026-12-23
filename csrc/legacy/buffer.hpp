@@ -153,9 +153,7 @@ public:
             icn_use(icn_use),
             backend_kind(backend_kind),
             use_direct(get_use_direct() && is_icn_only(icn_use)) {
-        // The communication backend is fixed at build time (`DEEPEP_BACKEND`), so only
-        // one backend's kernels exist in this binary. Reject a mismatching request here
-        // instead of launching kernels that talk to the wrong transport.
+        // The JIT compiler and host extension must use the same build-time backend.
         EP_HOST_ASSERT(backend_kind == kCompiledBackendKind and
                        "Requested backend was not compiled into DeepEP; rebuild with DEEPEP_BACKEND=sailshmem|pccl_gin");
 
@@ -611,7 +609,7 @@ public:
             rdma_buffer_ptr = pccl_mapped_window_ptr;
             HGGC_CHECK(hggcMemset(rdma_buffer_ptr, 0, num_rdma_bytes));
 
-            // Publish device-side handles for the AOT and JIT launchers.
+            // Publish device-side handles for the JIT launchers.
             legacy::legacy_backend_state().pccl_dev_comm = pccl_dev_comm;
             legacy::legacy_backend_state().pccl_window = pccl_window;
             HGGC_CHECK(hggcDeviceSynchronize());
@@ -1328,7 +1326,7 @@ public:
         }
 
         // Launch data dispatch
-        // NOTES: the buffer size checks are moved into the `.cu` file
+        // The host launcher checks the buffer sizes.
         internode::dispatch(recv_x.data_ptr(), recv_x_scales_ptr, recv_topk_idx_ptr, recv_topk_weights_ptr,
                             cached_mode ? nullptr : recv_src_meta->data_ptr(),
                             x.data_ptr(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
