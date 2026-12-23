@@ -68,9 +68,13 @@ env/
 *.bak
 *.orig
 *.txt
+!CMakeLists.txt
 *.json*
 !/.github/xtest/daily/M890P_cx8-*.json
 # Test artifacts
+.verify_device/
+.verify_host/
+.verify_compile/
 test-results/
 coverage/
 *.gcov

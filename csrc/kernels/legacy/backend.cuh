@@ -107,7 +107,7 @@ struct LegacyDispatchConfig {
 };
 enum {
     LEGACY_DISPATCH_MASK_ADAPTIVE = KERNEL_DISPATCH_AUTO,
-    LEGACY_DISPATCH_MASK_FULL     = KERNEL_DISPATCH_AUTO,
+    LEGACY_DISPATCH_MASK_FULL     = KERNEL_DISPATCH_DRV_DEFAULT,
 };
 #else
 using LegacyDispatchConfig = sailshmemi_dispatch_config;
@@ -121,7 +121,9 @@ template <typename KernelHandleT, typename ConfigT>
 inline int set_dispatch_strategy(KernelHandleT kernel_handle, ConfigT* config) {
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
     return set_kernel_dispatch_config(kernel_handle, config->dispatch_policy,
-                                      config->one_batch_per_ce);
+                                      config->one_batch_per_ce,
+                                      /*d2d_disp_ping_pong_en=*/0,
+                                      config->num_blocks);
 #else
     return sailshmemx_set_dispatch_strategy_by_handle(kernel_handle, config);
 #endif

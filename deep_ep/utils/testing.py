@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import torch
 import numpy as np
@@ -219,3 +220,19 @@ def bench_kineto(fn,
 
     # Return execution durations
     return kernel_durations if is_tuple else kernel_durations[0]
+
+
+def parse_num_bytes(text: str) -> int:
+    """Parse a byte count with an optional binary suffix, e.g. `256M` or `1GiB`."""
+    match = re.fullmatch(r'\s*([0-9.]+)\s*([kmgt])?(?:i?b)?\s*', text, re.IGNORECASE)
+    if match is None:
+        raise ValueError(f'{text!r} is not a byte count')
+    scale = {None: 1, 'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30, 't': 1 << 40}
+    suffix = match.group(2)
+    try:
+        value = int(float(match.group(1)) * scale[suffix.lower() if suffix else None])
+    except ValueError:
+        raise ValueError(f'{text!r} has an unparseable number')
+    if value <= 0:
+        raise ValueError(f'byte count must be positive, got {value}')
+    return value

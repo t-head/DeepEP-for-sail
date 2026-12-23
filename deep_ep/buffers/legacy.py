@@ -9,7 +9,7 @@ import deep_ep._C as _C
 # noinspection PyUnresolvedReferences
 from deep_ep._C import Config, EventHandle
 from ..utils.event import EventOverlap
-from ..utils.comm import is_group_in_same_mnnvl_domain
+from ..utils.fabric import is_group_in_same_mnnvl_domain
 from ..utils.envs import configure_eic_normal_env
 def DJB2aHash(s) -> int:
     hash_value = 5381

@@ -2,11 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdio>
 #include <filesystem>
+#include <iomanip>
 #include <functional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <unistd.h>
 
 #include <deep_ep/common/exception.cuh>
@@ -14,6 +20,42 @@
 #include "format.hpp"
 
 namespace deep_ep {
+
+template <typename Cleanup>
+static void best_effort_cleanup(const char* operation, Cleanup&& cleanup) noexcept {
+    try {
+        if constexpr (std::is_void_v<std::invoke_result_t<Cleanup>>) {
+            cleanup();
+        } else {
+            const auto error = cleanup();
+            if (static_cast<int>(error) != 0)
+                std::fprintf(stderr, "DeepEP cleanup failed: %s (%d)\n", operation, static_cast<int>(error));
+        }
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "DeepEP cleanup threw: %s (%s)\n", operation, error.what());
+    } catch (...) {
+        std::fprintf(stderr, "DeepEP cleanup threw: %s\n", operation);
+    }
+}
+
+// Roll back failed construction without masking the original exception.
+template <typename Cleanup>
+class ScopeExit {
+    Cleanup cleanup;
+    bool active = true;
+
+public:
+    explicit ScopeExit(Cleanup cleanup): cleanup(std::move(cleanup)) {
+        static_assert(std::is_nothrow_invocable_v<Cleanup>, "ScopeExit cleanup must not throw");
+    }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+    ~ScopeExit() noexcept {
+        if (active)
+            cleanup();
+    }
+    void release() noexcept { active = false; }
+};
 
 // ReSharper disable once CppNotAllPathsReturnValue
 template <typename dtype_t>
@@ -65,11 +107,11 @@ static std::filesystem::path make_dirs(const std::filesystem::path& path) {
 }
 
 static std::string get_uuid() {
-    static std::random_device rd;
-    static std::mt19937 gen([]() {
+    thread_local static std::random_device rd;
+    thread_local static std::mt19937 gen([]() {
         return rd() ^ std::chrono::steady_clock::now().time_since_epoch().count();
     }());
-    static std::uniform_int_distribution<uint32_t> dist;
+    thread_local static std::uniform_int_distribution<uint32_t> dist;
 
     std::stringstream ss;
     ss << getpid() << "-"

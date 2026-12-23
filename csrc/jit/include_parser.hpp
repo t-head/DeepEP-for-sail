@@ -2,23 +2,28 @@
 
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "../utils/format.hpp"
+#include "../utils/hash.hpp"
+#include "../utils/lazy_init.hpp"
 #include "../utils/system.hpp"
 
 namespace deep_ep::jit {
 
 class IncludeParser {
+    inline static std::recursive_mutex mutex;
     std::unordered_map<std::string, std::optional<std::string>> cache;
 
     static std::vector<std::string> get_includes(const std::string& code, const std::filesystem::path& file_path = "") {
         std::vector<std::string> includes;
-        const std::regex pattern(R"(#\s*include\s*[<"][^>"]+[>"])");
+        static const std::regex pattern(R"(#\s*include\s*[<"][^>"]+[>"])");
         std::sregex_iterator iter(code.begin(), code.end(), pattern);
         const std::sregex_iterator end;
 
@@ -48,10 +53,15 @@ public:
     static std::filesystem::path library_include_path;
 
     static void prepare_init(const std::string& library_root_path) {
-        library_include_path = std::filesystem::path(library_root_path) / "include";
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        const auto path = std::filesystem::path(library_root_path) / "include";
+        EP_HOST_ASSERT(library_include_path.empty() or library_include_path == path);
+        if (library_include_path.empty())
+            library_include_path = path;
     }
 
     std::string get_hash_value(const std::string& code, const bool& exclude_code = true) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
         std::stringstream ss;
         for (const auto& i: get_includes(code))
             ss << get_hash_value_by_path(library_include_path / i) << "$";
@@ -61,6 +71,7 @@ public:
     }
 
     std::string get_hash_value_by_path(const std::filesystem::path& path) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
         // Check whether hit in cache
         // ReSharper disable once CppUseAssociativeContains
         if (cache.count(path) > 0) {
@@ -76,7 +87,14 @@ public:
             EP_HOST_UNREACHABLE(fmt::format("Failed to open: {}", path.string()));
         std::string code((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         cache[path] = std::nullopt;
-        return (cache[path] = get_hash_value(code, false)).value();
+        try {
+            const auto hash = get_hash_value(code, false);
+            cache[path] = hash;
+            return hash;
+        } catch (...) {
+            cache.erase(path);
+            throw;
+        }
     }
 };
 

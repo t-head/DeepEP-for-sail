@@ -2,6 +2,8 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <memory>
+#include <pybind11/pybind11.h>
+#include <torch/python.h>
 
 #include <deep_ep/common/exception.cuh>
 
@@ -25,6 +27,13 @@ struct EventHandle {
 
     void current_stream_wait() const { at::cuda::getCurrentCUDAStream().unwrap().wait(*event); }
 };
+
+// Legacy and non-legacy buffers share the same event type, registered once at the extension entry.
+static void register_event_apis(pybind11::module_& m) {
+    pybind11::class_<EventHandle>(m, "EventHandle")
+        .def(pybind11::init<>())
+        .def("current_stream_wait", &EventHandle::current_stream_wait);
+}
 
 static torch::Event create_event(const at::cuda::CUDAStream& s) {
     auto event = torch::Event(torch::kCUDA);

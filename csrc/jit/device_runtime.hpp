@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <deep_ep/common/exception.cuh>
 
 #include "../utils/lazy_init.hpp"
@@ -7,10 +9,12 @@
 namespace deep_ep::jit {
 
 class DeviceRuntime {
+    std::mutex mutex;
     int64_t cached_clock_rate = 0;
     std::shared_ptr<hggcDeviceProp> cached_prop;
 
     std::shared_ptr<hggcDeviceProp> get_prop() {
+        std::lock_guard<std::mutex> lock(mutex);
         if (cached_prop == nullptr) {
             int device_idx;
             hggcDeviceProp prop;
@@ -23,6 +27,7 @@ class DeviceRuntime {
 
 public:
     int64_t get_clock_rate() {
+        std::lock_guard<std::mutex> lock(mutex);
         if (cached_clock_rate == 0) {
             // NOTES: we should convert kHz into Hz
             int device_idx, rate;
@@ -39,6 +44,15 @@ public:
 
     int get_num_sms() {
         return get_prop()->multiProcessorCount;
+    }
+
+    int get_max_threads_per_block() {
+        return get_prop()->maxThreadsPerBlock;
+    }
+
+    int64_t get_l2_cache_bytes() {
+        const auto bytes = static_cast<int64_t>(get_prop()->l2CacheSize);
+        return bytes > 0 ? bytes : int64_t(32) * 1024 * 1024;
     }
 
     std::pair<int, int> get_arch_pair() {

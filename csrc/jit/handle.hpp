@@ -2,12 +2,15 @@
 
 #include <hggc.h>
 #include <hggc_runtime.h>
+#include <array>
 #include <filesystem>
+#include <memory>
 #include <thread>
 #include <variant>
 #include <deep_ep/common/exception.cuh>
 
 #include "../utils/lazy_driver.hpp"
+#include "../utils/system.hpp"
 
 #ifndef DEEPEP_LEGACY_BACKEND_GIN
 // Use the SDK's Host declarations and aliases; do not redefine its ABI here.
@@ -31,24 +34,27 @@ using LaunchAttrHandle = hggcLaunchAttribute;
 
 static KernelHandle load_kernel(const std::filesystem::path& hgbin_path, const std::string& func_name,
                                 LibraryHandle *library_opt = nullptr, bool init_sailshmem = false) {
-    hggcLibrary_t library;
+#ifdef DEEPEP_LEGACY_BACKEND_GIN
+    EP_HOST_ASSERT(not init_sailshmem and "init_sailshmem is not supported in a PCCL GIN build");
+#endif
+    hggcLibrary_t library{};
     KernelHandle kernel{};
     HGGC_RUNTIME_CHECK(hggcLibraryLoadFromFile(&library, hgbin_path.c_str(), nullptr, nullptr, 0, nullptr, nullptr, 0));
-    if (init_sailshmem) {
-#ifdef DEEPEP_LEGACY_BACKEND_GIN
-        EP_HOST_ASSERT(false and "init_sailshmem is not supported in a PCCL GIN build");
-#else
-        auto ret = nvshmemx_hglibrary_init(library);
-        if (ret != 0) {
-            hggcLibraryUnload(library);
-            EP_HOST_ASSERT(false and "nvshmemx_hglibrary_init failed; sailSHMEM device state not registered");
-        }
-#endif
-    }
+    ScopeExit rollback([&]() noexcept {
+        best_effort_cleanup("hggcLibraryUnload after failed load", [&] { return hggcLibraryUnload(library); });
+    });
+    // Resolve the entry point before registering persistent SailSHMEM device state.
     HGGC_RUNTIME_CHECK(hggcLibraryGetKernel(&kernel, library, func_name.c_str()));
+#ifndef DEEPEP_LEGACY_BACKEND_GIN
+    if (init_sailshmem) {
+        const auto ret = nvshmemx_hglibrary_init(library);
+        EP_HOST_ASSERT(ret == 0 and "nvshmemx_hglibrary_init failed; sailSHMEM device state not registered");
+    }
+#endif
 
     if (library_opt != nullptr)
         *library_opt = {library, init_sailshmem};
+    rollback.release();
     return kernel;
 }
 
@@ -87,13 +93,19 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
         attr.id = hggcLaunchAttributeClusterDimension;
         attr.val.clusterDim = {static_cast<unsigned>(cluster_dim), 1, 1};
     }
+    if (enable_pdl) {
+        auto& attr = attrs[config.numAttrs ++];
+        attr.id = hggcLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+    }
     return config;
 }
 
 template<typename... ActTypes>
 static auto launch_kernel(const KernelHandle& kernel, const LaunchConfigHandle& config, ActTypes&&... args) {
-    void *ptr_args[] = { &args... };
-    return hggcLaunchKernelExC(&config, kernel, ptr_args);
+    // Driver/runtime APIs copy each value from host argument storage, including device-pointer values.
+    std::array<void*, sizeof...(ActTypes)> ptr_args{const_cast<void*>(static_cast<const void*>(std::addressof(args)))...};
+    return hggcLaunchKernelExC(&config, kernel, sizeof...(ActTypes) == 0 ? nullptr : ptr_args.data());
 }
 
 #else
@@ -108,43 +120,42 @@ using LaunchAttrHandle = HGlaunchAttribute;
 
 static KernelHandle load_kernel(const std::filesystem::path& hgbin_path, const std::string& func_name,
                                LibraryHandle *library_opt = nullptr, bool init_sailshmem = false) {
-    KernelHandle kernel;
+    KernelHandle kernel{};
 
     if (init_sailshmem) {
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
         EP_HOST_ASSERT(false and "init_sailshmem is not supported in a PCCL GIN build");
 #else
-        // For NVSHMEM kernels: the library API registers runtime resources, allowing
-        // the module initializer to access __constant__ symbols in device-linked binaries.
-        HGlibrary hglib;
+        // The library API exposes constant device state to the sailSHMEM initializer.
+        HGlibrary hglib{};
         HGGC_DRIVER_CHECK(hgLibraryLoadFromFile(&hglib, hgbin_path.c_str(),
                                                 nullptr, nullptr, 0, nullptr, nullptr, 0));
-        // why: nvshmemx_hglibrary_init registers sailSHMEM device-side state (constant
-        // symbols, transport handles) against this HGlibrary. If it fails, the kernel
-        // will still load and launch but read uninitialized NVSHMEM symbols, causing
-        // silent memory corruption or hangs. Fail loudly here so misconfiguration is
-        // surfaced at compile/load time rather than at runtime.
-        auto ret = nvshmemx_hglibrary_init(hglib);
-        if (ret != 0) {
-            hgLibraryUnload(hglib);  // Clean up library before throwing exception
-            EP_HOST_ASSERT(false and "nvshmemx_hglibrary_init failed; sailSHMEM device state not registered");
-        }
-
-        HGkernel hgkernel;
+        ScopeExit rollback([&]() noexcept {
+            best_effort_cleanup("hgLibraryUnload after failed load", [&] { return hgLibraryUnload(hglib); });
+        });
+        HGkernel hgkernel{};
         HGGC_DRIVER_CHECK(hgLibraryGetKernel(&hgkernel, hglib, func_name.c_str()));
         HGGC_DRIVER_CHECK(hgKernelGetFunction(&kernel, hgkernel));
+        // Register state only after both lookups succeed; registered Sail libraries persist for process lifetime.
+        const auto ret = nvshmemx_hglibrary_init(hglib);
+        EP_HOST_ASSERT(ret == 0 and "nvshmemx_hglibrary_init failed; sailSHMEM device state not registered");
 
         if (library_opt != nullptr)
             *library_opt = hglib;
+        rollback.release();
 #endif
     } else {
         // Standard path for non-NVSHMEM kernels (e.g., elastic)
-        HGmodule module;
+        HGmodule module{};
         HGGC_DRIVER_CHECK(lazy_hgModuleLoad(&module, hgbin_path.c_str()));
+        ScopeExit rollback([&]() noexcept {
+            best_effort_cleanup("hgModuleUnload after failed load", [&] { return lazy_hgModuleUnload(module); });
+        });
         HGGC_DRIVER_CHECK(lazy_hgModuleGetFunction(&kernel, module, func_name.c_str()));
 
         if (library_opt != nullptr)
             *library_opt = module;
+        rollback.release();
     }
     return kernel;
 }
@@ -213,8 +224,9 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
 
 template<typename... ActTypes>
 static auto launch_kernel(const KernelHandle& kernel, const LaunchConfigHandle& config, ActTypes&&... args) {
-    void *ptr_args[] = { &args... };
-    return lazy_hgLaunchKernelEx(&config, kernel, ptr_args, nullptr);
+    // Keep argument addresses until the synchronous API call has copied all scalar/POD/pointer values.
+    std::array<void*, sizeof...(ActTypes)> ptr_args{const_cast<void*>(static_cast<const void*>(std::addressof(args)))...};
+    return lazy_hgLaunchKernelEx(&config, kernel, sizeof...(ActTypes) == 0 ? nullptr : ptr_args.data(), nullptr);
 }
 
 #endif

@@ -10,9 +10,15 @@
 
 #include "jit/api.hpp"
 #ifdef DEEPEP_ENABLE_V2
-#include "elastic/buffer.hpp"
+#include "buffers/base.hpp"
+#include "buffers/bucket.hpp"
+#include "buffers/engram.hpp"
+#include "buffers/ep.hpp"
+#include "buffers/pp.hpp"
+#include "comm/api.hpp"
 #endif
 #include "legacy/buffer.hpp"
+#include "utils/event.hpp"
 
 #ifndef TORCH_EXTENSION_NAME
 #define TORCH_EXTENSION_NAME _C
@@ -31,6 +37,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // JIT API
     deep_ep::jit::register_apis(m);
 
+    deep_ep::register_event_apis(m);
+
     // Register legacy buffer APIs
     deep_ep::legacy::register_apis(m);
 
@@ -39,7 +47,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // to tell whether this wheel carries the elastic (v2) APIs.
     m.attr("topk_idx_t") = py::cast(c10::CppTypeToScalarType<deep_ep::topk_idx_t>::value);
 
-    // Register elastic buffer (DeepEP V2) APIs
-    deep_ep::elastic::register_apis(m);
+    m.attr("has_v25") = true;
+    m.def("get_num_allocation_alignment", []() { return deep_ep::kNumAllocationAlignmentBytes; });
+    m.def("get_num_tma_alignment", []() { return deep_ep::kNumTMAAlignmentBytes; });
+    m.def("get_num_rdma_alignment", []() { return deep_ep::kNumRDMAAlignmentBytes; });
+    deep_ep::comm::register_apis(m);
+    deep_ep::base::register_apis(m);
+    deep_ep::ep::register_apis(m);
+    deep_ep::engram::register_apis(m);
+    deep_ep::bucket::register_apis(m);
+    deep_ep::pp::register_apis(m);
+#else
+    m.attr("has_v25") = false;
 #endif
 }

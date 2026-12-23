@@ -5,10 +5,13 @@
 #include <cerrno>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <regex>
+#include <unordered_map>
 #include <string>
 
 #include <deep_ep/common/exception.cuh>
+#include <deep_ep/common/compiled.cuh>
 
 #include "../utils/format.hpp"
 #include "../utils/hash.hpp"
@@ -20,6 +23,17 @@
 namespace deep_ep::jit {
 
 class Compiler {
+    inline static std::mutex compile_mutex;
+    inline static std::unordered_map<std::string, std::shared_ptr<std::mutex>> compile_locks;
+
+    static std::shared_ptr<std::mutex> get_compile_lock(const std::filesystem::path& path) {
+        std::lock_guard<std::mutex> lock(compile_mutex);
+        auto& mutex = compile_locks[std::filesystem::absolute(path).lexically_normal().string()];
+        if (mutex == nullptr)
+            mutex = std::make_shared<std::mutex>();
+        return mutex;
+    }
+
 public:
     static std::filesystem::path library_root_path;
     static std::filesystem::path library_include_path;
@@ -90,8 +104,10 @@ public:
 
         // Some special flags for EP
         // TODO: make it more general, e.g. `EP_JIT_EXTRA_FLAGS`
-        if (int num_topk_idx_bits = get_env("EP_NUM_TOPK_IDX_BITS", 0); num_topk_idx_bits != 0)
-            flags += fmt::format(" -DEP_NUM_TOPK_IDX_BITS={}", num_topk_idx_bits);
+        const int num_topk_idx_bits = get_env<int>("EP_NUM_TOPK_IDX_BITS", EP_NUM_TOPK_IDX_BITS);
+        EP_HOST_ASSERT(num_topk_idx_bits == EP_NUM_TOPK_IDX_BITS and
+                       "EP_NUM_TOPK_IDX_BITS must match this wheel; rebuild DeepEP instead of overriding its ABI");
+        flags += fmt::format(" -DEP_NUM_TOPK_IDX_BITS={}", EP_NUM_TOPK_IDX_BITS);
 
         // Mirror the AOT profiler switch: setup.py adds `-DENABLE_PROFILER` to the
         // main extension when DEEPEP_PROFILER_ENABLE=1. Tie JIT kernels to the same
@@ -168,6 +184,12 @@ public:
         const auto lock_dir = make_dirs(cache_dir_path / "locks");
         const auto lock_path = lock_dir / (lock_name + ".lock");
 
+        // POSIX record locks are process-scoped; serialize threads before opening the same lock file.
+        const auto thread_mutex = get_compile_lock(lock_path);
+        std::lock_guard<std::mutex> thread_lock(*thread_mutex);
+        if (KernelRuntime::check_validity(dir_path))
+            return;
+
         // Open lock file (create if not exists)
         int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
         EP_HOST_ASSERT(lock_fd >= 0 && "Failed to open JIT lock file");
@@ -242,8 +264,9 @@ public:
         std::error_code error_code;
         std::filesystem::rename(tmp_dir_path, dir_path, error_code);
         if (error_code) {
-            // Another process created dir_path between our check and rename (shouldn't happen
-            // with exclusive lock, but handle gracefully for safety)
+            // Only accept a concurrent publisher if its artifact is complete.
+            EP_HOST_ASSERT(KernelRuntime::check_validity(dir_path) and
+                           "Failed to publish JIT cache artifact");
             safe_remove_all(tmp_dir_path);
         }
 
@@ -252,6 +275,20 @@ public:
         tmp_guard.consumed = true;
 
         // lock_guard destructor releases flock and closes fd
+    }
+
+    std::string get_effective_flags(bool init_sailshmem, bool skip_rdc) const {
+#ifdef DEEPEP_LEGACY_BACKEND_GIN
+        EP_HOST_ASSERT(not init_sailshmem and "SailSHMEM initialization is unavailable in a PCCL GIN build");
+#else
+        EP_HOST_ASSERT((not init_sailshmem or
+                        (not skip_rdc and not rdc_flags.empty() and rdc_flags.find("-rdc=true") != std::string::npos)) and
+                       "SailSHMEM device-state initialization requires RDC and the device library");
+#endif
+        auto effective_flags = flags;
+        if (not skip_rdc and not rdc_flags.empty())
+            effective_flags += " " + rdc_flags;
+        return effective_flags;
     }
 
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code,
@@ -263,21 +300,19 @@ public:
         // This avoids the previous "stuff everything into `flags` then string-surgery it out"
         // pattern, which was brittle against future device libraries (e.g., -lpccl_device),
         // adjacent -L flags in extra user flags, and token-boundary edge cases.
-        std::string effective_flags = flags;
-        if (not skip_rdc and not rdc_flags.empty())
-            effective_flags += " " + rdc_flags;
+        const auto effective_flags = get_effective_flags(init_sailshmem, skip_rdc);
 
         const auto kernel_signature = fmt::format("{}$${}$${}$${}", name, signature, effective_flags, code);
         const auto kernel_hash = get_hex_digest(kernel_signature);
         const auto dir_path = cache_dir_path / "cache" / fmt::format("kernel.{}.{}", name, kernel_hash);
 
-        // Hit the runtime cache (in-memory)
-        if (const auto runtime = kernel_runtime_cache->get(dir_path, init_sailshmem); runtime != nullptr)
+        // Capture may only reuse a kernel that was already loaded before capture began.
+        if (const auto runtime = kernel_runtime_cache->get(dir_path, init_sailshmem, /*allow_load=*/false); runtime != nullptr)
             return runtime;
 
         // Guard: compilation inside CUDA graph capture is not supported
         hggcStreamCaptureStatus capture_status;
-        hggcStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &capture_status);
+        HGGC_RUNTIME_CHECK(hggcStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &capture_status));
         if (capture_status != hggcStreamCaptureStatusNone) {
             printf("ERROR: JIT kernel '%s' is not pre-warmed but we are inside CUDA graph capture.\n"
                    "Run this config once outside torch.cuda.graph() first.\n", name.c_str());
@@ -334,14 +369,21 @@ class HGCCCompiler final: public Compiler {
     }
 
 public:
-    HGCCCompiler() {
+    explicit HGCCCompiler(const std::string& target_arch = "") {
         hgcc_path = sdk_home / "bin/hgcc";
         if (const auto override_path = get_env<std::string>("EP_JIT_HGCC_COMPILER"); not override_path.empty())
             hgcc_path = override_path;
         const auto [hgcc_major, hgcc_minor] = get_hgcc_version();
         signature = fmt::format("HGCC{}.{}", hgcc_major, hgcc_minor);
-        const auto [major, minor] = device_runtime->get_arch_pair();
-        switch (major * 10 + minor) {
+        int arch;
+        if (target_arch.empty()) {
+            const auto [major, minor] = device_runtime->get_arch_pair();
+            arch = major * 10 + minor;
+        } else {
+            EP_HOST_ASSERT(target_arch == "80" or target_arch == "89");
+            arch = std::stoi(target_arch);
+        }
+        switch (arch) {
             case 80: flags += " -arch=ppu_10"; break;
             case 89: flags += " -arch=ppu_15"; break;
             default: EP_HOST_ASSERT(false and "Unsupported PPU architecture");
@@ -357,6 +399,8 @@ public:
             flags += fmt::format(" -I{}", path.c_str());
         if (std::filesystem::is_regular_file(sdk_home / "include/sail/cooperative_groups.h"))
             flags += " -DDEEPEP_USE_SDK_2V3";
+        if (std::filesystem::exists(sdk_home / "include/sail"))
+            flags += fmt::format(" -I{}", (sdk_home / "include/sail").c_str());
         // NVSHMEM/sailSHMEM include path (required for legacy kernel JIT).
         // NOTE: include path is always applied via `flags` (cheap, harmless).
         // The RDC + device-link piece goes into `rdc_flags` so build() can opt

@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
 
 #define EP_DECLARE_STATIC_VAR_IN_CLASS(cls, name) inline decltype(cls::name) cls::name
 
@@ -14,12 +15,12 @@ public:
         : factory(std::move(factory)) {}
 
     T* operator -> () {
-        if (ptr == nullptr)
-            ptr = factory();
+        std::call_once(init_flag, [this]() { ptr = factory(); });
         return ptr.get();
     }
 
 private:
+    std::once_flag init_flag;
     std::shared_ptr<T> ptr;
     std::function<std::shared_ptr<T>()> factory;
 };
