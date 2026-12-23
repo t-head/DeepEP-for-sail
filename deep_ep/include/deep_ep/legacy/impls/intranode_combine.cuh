@@ -1,7 +1,6 @@
 #pragma once
 
 // Pure device kernel: intranode combine (+ reduction helpers)
-// No host code, no AOT launcher, no macro guards.
 
 #include <deep_ep/legacy/common/configs.cuh>
 #include <deep_ep/legacy/common/buffer.cuh>
@@ -460,7 +459,7 @@ combine(dtype_t* recv_x, float* recv_topk_weights,
     EP_DEVICE_ASSERT(num_topk <= 32);
 
     constexpr int kDtypePerInt4 = sizeof(int4) / sizeof(dtype_t);
-    // Keep row width and ring-buffer capacity as runtime values for both JIT and AOT kernels.
+    // Keep row width and ring-buffer capacity as runtime values.
     const int hidden_int4 = hidden * sizeof(dtype_t) / sizeof(int4);
     auto x_int4 = reinterpret_cast<const int4*>(x);
     auto bias_0_int4 = reinterpret_cast<const int4*>(bias_0);

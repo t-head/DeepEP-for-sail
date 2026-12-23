@@ -45,7 +45,7 @@ Set up the SAIL SDK, PPU-enabled PyTorch, and the communication dependencies des
 
 - **Legacy V1** uses `Buffer` with either `sailshmem` or `pccl_gin`, selected at build time with `DEEPEP_BACKEND`.
 - **V2** uses `ElasticBuffer` and requires GIN-capable PCCL, independently of the selected Legacy backend.
-- Legacy supports both AOT and JIT; heavyweight AOT kernels are disabled by default. V2 uses HGCC JIT.
+- Legacy and V2 both compile device kernels at runtime.
 - Keep the SDK compiler, dependency headers, and required libraries available at runtime for JIT compilation.
 
 For an in-place Legacy sailSHMEM build, initialize the SDK environment and set `PPU_SDK`, `PPU_PATH`, and `SAILSHMEM_DIR`, then run:
@@ -60,7 +60,7 @@ To validate a PCCL GIN build, configure `PCCL_HOME` for a compatible PCCL instal
 DEEPEP_BACKEND=pccl_gin python setup.py build_ext --inplace
 ```
 
-When changing shared Legacy kernel implementations or compilation paths, also validate an AOT-enabled build with `DEEPEP_DISABLE_AOT=0`. Select AOT with `DEEPEP_USE_JIT=0` only when that build includes it. Warm up each JIT kernel configuration outside graph capture before testing graph execution.
+When changing kernel implementations or compilation paths, verify first use with a fresh `EP_JIT_CACHE_DIR` and reuse the same cache in a second process. Warm up each JIT kernel configuration outside graph capture before testing graph execution.
 
 ### Functional Tests
 
@@ -98,7 +98,7 @@ Select tests based on the affected code and describe the coverage in your pull r
 
 - Legacy V1 and V2 paths, where shared code is changed.
 - Legacy sailSHMEM and PCCL GIN builds, where backend-independent code is changed.
-- AOT and JIT behavior, including first-use compilation and cached execution.
+- JIT behavior, including first-use compilation and cached execution.
 - Relevant EP sizes, hidden dimensions, expert counts, TopK values, and balanced or imbalanced routing.
 - BF16, INT8, FP8, and MXFP4 paths supported by the affected API and hardware. FP8/MXFP4 tests require M890; do not assume every format is supported by both V1 and V2.
 - Cached handles, expanded layouts, asynchronous stream dependencies, receive hooks, graph replay, and SBO when affected.
@@ -135,7 +135,7 @@ For performance changes, provide before/after measurements on the same hardware,
 ### PPU Kernels and Compilation
 
 - Follow the existing host launchers and JIT runtime rather than introducing a separate kernel-launch or compilation framework.
-- Keep shared AOT/JIT implementations consistent. Device implementations live under [deep_ep/include/deep_ep](deep_ep/include/deep_ep); host bindings and launchers live under [csrc](csrc).
+- Keep device implementations under [deep_ep/include/deep_ep](deep_ep/include/deep_ep) and host bindings and JIT launchers under [csrc](csrc).
 - Account for register use, shared memory, occupancy, transfer alignment, and warp divergence when changing performance-critical code.
 - Preserve synchronization and memory-ordering invariants. Removing a barrier or fence requires a correctness argument and validation on the affected transport and PPU configurations.
 - Do not add device instructions or quantization formats unsupported by the target product.

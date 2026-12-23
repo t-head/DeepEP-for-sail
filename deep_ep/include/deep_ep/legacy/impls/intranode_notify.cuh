@@ -4,7 +4,6 @@
 //   - notify_dispatch
 //   - cached_notify_dispatch
 //   - cached_notify_combine
-// No host code, no AOT launcher, no macro guards.
 
 #include <deep_ep/legacy/common/configs.cuh>
 #include <deep_ep/legacy/common/buffer.cuh>

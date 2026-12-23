@@ -5,7 +5,7 @@ not part of this release. Unsupported QP paths fail LL initialization or the
 generic device-dispatch check.
 
 The public API, Normal IBRC path, per-QP dispatch framework, MLX5/EIC
-provider implementations, AOT/JIT launch selection and generic fallback
+provider implementations, JIT launch configuration and generic fallback
 remain unchanged. TROCE is added as an independent per-QP data path using
 the device semantics from DeepEP commit `c82b008e17`, adapted to the current
 provider architecture and the matching SailSHMEM TROCE provider.

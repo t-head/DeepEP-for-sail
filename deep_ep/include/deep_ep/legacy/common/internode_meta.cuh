@@ -1,18 +1,7 @@
 #pragma once
 
-// Shared metadata helpers for internode kernels.
-//
-// These are used by both:
-//   - internode.cu (device + host launcher AOT path), compiled by HGCC
-//   - internode_jit_host.cpp (JIT host launchers), compiled by host compiler
-//
-// Why a separate header: the host JIT translation unit must call
-// get_rdma_clean_meta() / get_nvl_clean_meta() to compute clean offsets before
-// launching the JIT-compiled kernel, but it cannot include internode.cu.
-// All entities here must therefore be safe to compile in both contexts —
-// __host__ __device__ qualifiers must work on the host side (they expand to
-// empty when __HGGCCC__ is undefined, via hggc_runtime.h that configs.cuh
-// already pulls in).
+// Host launchers and device kernels must agree on the SourceMeta layout and
+// clean offsets. Keep this header usable by the host compiler without device intrinsics.
 
 #include <utility>
 
@@ -54,10 +43,6 @@ struct SourceMeta {
 };
 
 EP_STATIC_ASSERT(sizeof(SourceMeta) % sizeof(int) == 0, "Invalid size of `SourceMeta`");
-
-// get_source_meta_bytes() is declared in api.cuh and defined out-of-line in
-// internode.cu so external link-time users (buffer.hpp / config.hpp) resolve a
-// single strong symbol from the AOT TU. Do not redefine it here.
 
 __host__ __device__ __forceinline__
 int get_num_bytes_per_rdma_token(int hidden_int4, int num_scales, int num_topk_idx, int num_topk_weights) {

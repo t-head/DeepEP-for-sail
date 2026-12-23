@@ -72,8 +72,7 @@ public:
         // without top-k metadata and with zero or one scale per token.
         const int batch_scales = (args.num_ranks >= 2 and args.num_topk == 0 and args.num_scales <= 1)
                                ? args.num_scales : -1;
-        // `kHiddenInt4` takes the actual row width so that row-width arithmetic folds at compile
-        // time; only AOT keeps the default zero, i.e. the runtime row width.
+        // Specialize the row width so the compiler can fold offset calculations.
         return fmt::format(R"(
 #include <deep_ep/legacy/impls/intranode_dispatch.cuh>
 

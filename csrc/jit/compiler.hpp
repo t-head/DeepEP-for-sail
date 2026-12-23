@@ -93,16 +93,18 @@ public:
         if (int num_topk_idx_bits = get_env("EP_NUM_TOPK_IDX_BITS", 0); num_topk_idx_bits != 0)
             flags += fmt::format(" -DEP_NUM_TOPK_IDX_BITS={}", num_topk_idx_bits);
 
-        // Mirror the AOT profiler switch: setup.py adds `-DENABLE_PROFILER` to the
-        // main extension when DEEPEP_PROFILER_ENABLE=1. Tie JIT kernels to the same
-        // build state so their INSPECT() instrumentation and the combine
-        // launch_count increment are compiled in; otherwise JIT kernels stay silent
-        // and dump_profiler() emits nothing (launch_count never advances).
+        // Keep diagnostic builds consistent across host and device code.
+#ifdef BYPASS_RDMA
+        flags += " -DBYPASS_RDMA";
+#endif
+#ifdef BYPASS_ICN
+        flags += " -DBYPASS_ICN";
+#endif
 #ifdef ENABLE_PROFILER
         flags += " -DENABLE_PROFILER";
 #endif
 
-        // Mirror the AOT backend selection: backend_traits.cuh only declares the
+        // Mirror the host backend selection: backend_traits.cuh only declares the
         // backend this build was configured for, so a JIT kernel compiled without
         // this macro would name a struct that does not exist in its own
         // translation unit (and would pick the wrong communication primitives).
@@ -349,8 +351,7 @@ public:
         flags += " -O3 -dopt 3 -Xcompiler -fPIC --expt-relaxed-constexpr --expt-extended-lambda";
 
         // PPU does not support aggressive PTX cache-hint instructions (ld.global.nc.L1::no_allocate,
-        // st.global.L1::no_allocate) on P2P IPC mapped memory.  The AOT build already passes this
-        // define via setup.py; mirror it here for JIT-compiled kernels.
+        // st.global.L1::no_allocate) on P2P IPC mapped memory.
         flags += " -DDISABLE_AGGRESSIVE_PTX_INSTRS";
 
         for (const auto& path : {library_include_path, sdk_home / "include", sdk_home / "include/hgtx3"})
