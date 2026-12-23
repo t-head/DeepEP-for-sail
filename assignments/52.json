@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "c934398bd876c8c948e09f91515460de9142dc02",
+    "input_fingerprint": "3c143bffc282608a259e73425b57c744fc4916999463aa4e33369fbbe52656e9",
+    "omitted_patches": [],
+    "pr_number": 52,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "workflow"
+      ],
+      "reason": "workflow: .github/scripts/review_automation.py changes classification validation and review-routing behavior by adding ReasonTooLong, splitting ask_json from classify, and introducing a single retry path that requests only a shortened reason while preserving module IDs/order; this is review-policy/module-classification automation, not library runtime or transport logic. The new .github/scripts/test_review_automation.py adds policy-focused tests for exact 1000-char handling, one-time retry constraints, invalid retry rejection, and strict saved-state validation, reinforcing the same workflow scope."
+    },
+    "run_number": 172
+  },
+  "pending_run_id": 51346008622,
+  "reviewers": {
+    "workflow": 340521072
+  }
+}
