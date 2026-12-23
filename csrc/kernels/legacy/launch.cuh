@@ -85,6 +85,38 @@ inline const KernelEnvCache& getKernelEnvCache() {
     return cfg;
 }
 
+namespace deep_ep::legacy {
+
+inline HGlaunchConfigAD make_helper_launch_config(HGlaunchAttributeAD (&attr)[2],
+                                                 int grid, int threads, hggcStream_t stream) {
+    auto& env_cache = getKernelEnvCache();
+    HGlaunchConfigAD config = {
+        static_cast<unsigned>(grid), 1, 1,
+        static_cast<unsigned>(threads), 1, 1,
+        0,
+        stream,
+        nullptr, 0
+    };
+    attr[0].id = HGAD_LAUNCH_ATTRIBUTE_COOPERATIVE;
+    attr[0].value.cooperative = 1;
+    attr[1].id = HGAD_LAUNCH_ATTRIBUTE_YIELD_MULTIPROCESSOR;
+    attr[1].value.yieldMultiprocessor = env_cache.disperse ?
+                                    HGAD_YIELD_MULTIPROCESSOR_DISPERSE : HGAD_YIELD_MULTIPROCESSOR_NONE;
+    config.attrs = attr;
+    config.numAttrs = 2;
+    return config;
+}
+
+template <typename... Args>
+inline void launch_cooperative(HGfunction kernel, hggcStream_t stream, int grid, int threads, Args... args) {
+    HGlaunchAttributeAD attrs[2];
+    auto config = make_helper_launch_config(attrs, grid, threads, stream);
+    void* params[] = {&args...};
+    HGGC_DRIVER_CHECK(hgLaunchKernelExAD(&config, kernel, params, nullptr));
+}
+
+}  // namespace deep_ep::legacy
+
 // TODO: runtime do not support hggcLaunchKernelExAD yet, munally workaround here
 // need remove after driver support
 template<typename... ExpTypes, typename... ActTypes>

@@ -213,7 +213,7 @@ if __name__ == '__main__':
 
     sources = ['csrc/python_api.cpp',
                'csrc/kernels/legacy/intranode_aot.cu', 'csrc/kernels/legacy/internode_aot.cu',
-               'csrc/kernels/legacy/internode_ll_aot.cu', 'csrc/kernels/legacy/internode_ll_direct.cu',
+               'csrc/kernels/legacy/internode_ll_aot.cu',
                # The internode_ll dispatch and per-num_topk combine template
                # families live in their own translation units so ninja compiles
                # them concurrently. Instantiated from a single .cu they serialize
@@ -241,12 +241,12 @@ if __name__ == '__main__':
     if not use_gin:
         # Implements the `deep_ep::sailshmem` host API (and owns `cpu_rdma_team`);
         # nothing in a GIN build references it.
-        sources.append('csrc/kernels/backend/sailshmem.cu')
+        sources.append('csrc/kernels/backend/sailshmem.cpp')
     if build_v2:
-        # `pccl.cu` implements the `deep_ep::pccl` host API and `hggc_driver.cu` the
+        # `pccl.cpp` implements the `deep_ep::pccl` host API and `hggc_driver.cpp` the
         # batched write/wait helpers; both are used only by elastic (v2).
-        sources.extend(['csrc/kernels/backend/pccl.cu',
-                        'csrc/kernels/backend/hggc_driver.cu'])
+        sources.extend(['csrc/kernels/backend/pccl.cpp',
+                        'csrc/kernels/backend/hggc_driver.cpp'])
 
     sdk_home = Path(sdk_dir if build_mode == 'sdk' else output_dir)
     if (sdk_home / 'include/sail/cooperative_groups.h').is_file():

@@ -310,31 +310,6 @@ static void __instantiate_kernel() {{
 };
 
 // ============================================================================
-// Helper: build a 2-attr HGlaunchConfigAD (cooperative + yield) matching
-// SETUP_LAUNCH_CONFIG in launch.cuh. Used by all 4 intranode helpers below.
-// Returns by filling the caller's `config` and `attr[2]` slots.
-// ============================================================================
-inline HGlaunchConfigAD make_helper_launch_config(HGlaunchAttributeAD (&attr)[2],
-                                                 int grid, int threads, hggcStream_t stream) {
-    auto& env_cache = getKernelEnvCache();
-    HGlaunchConfigAD config = {
-        static_cast<unsigned>(grid), 1, 1,        // grid dims
-        static_cast<unsigned>(threads), 1, 1,     // block dims
-        0,                                         // shared mem
-        stream,                                    // stream
-        nullptr, 0                                 // attrs (set below)
-    };
-    attr[0].id = HGAD_LAUNCH_ATTRIBUTE_COOPERATIVE;
-    attr[0].value.cooperative = 1;
-    attr[1].id = HGAD_LAUNCH_ATTRIBUTE_YIELD_MULTIPROCESSOR;
-    attr[1].value.yieldMultiprocessor = env_cache.disperse ?
-                                    HGAD_YIELD_MULTIPROCESSOR_DISPERSE : HGAD_YIELD_MULTIPROCESSOR_NONE;
-    config.attrs = attr;
-    config.numAttrs = 2;
-    return config;
-}
-
-// ============================================================================
 // Legacy Intranode Barrier JIT Runtime
 // Kernel: barrier<kNumRanks>(int** barrier_signal_ptrs, int rank, uint64_t timeout_cycles)
 // Launch: grid=1, block=32

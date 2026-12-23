@@ -334,4 +334,142 @@ static void __instantiate_kernel() {{
     }
 };
 
+// ============================================================================
+// Legacy Direct Dispatch Low-Latency JIT Runtime
+// ============================================================================
+class LegacyDispatchDirectLLRuntime final : public jit::LaunchRuntime<LegacyDispatchDirectLLRuntime> {
+public:
+    struct Args {
+        // Template parameters (compile-time specialization)
+        const char* quant_type;
+        int hidden;
+        bool enable_profiler;
+
+        // Runtime kernel parameters
+        void* packed_recv_x;
+        void* packed_recv_x_scales;
+        int64_t* packed_recv_src_info;
+        int64_t* packed_recv_layout_range;
+        int* packed_recv_count;
+        int* cumulative_local_expert_recv_stats;
+        int64_t* dispatch_wait_recv_cost_stats;
+        int64_t* rdma_recv_count;
+        int* rdma_recv_begin;
+        int* rdma_packed_recv_count;
+        float* rdma_packed_recv_x_scales;
+        void* staging_buffer;
+        const void* x;
+        const int64_t* topk_idx;
+        int* atomic_counter_per_expert;
+        int* atomic_finish_counter_per_expert;
+        int* begin_cache_per_expert;
+        int64_t* next_clean;
+        int num_next_clean_count;
+        int num_tokens;
+        int num_max_dispatch_tokens_per_rank;
+        int num_topk;
+        int num_experts;
+        int rank;
+        int num_ranks;
+        int num_warp_groups;
+        bool round_scale;
+        bool all_warps_send;
+        int phases;
+        uintptr_t* profiler_info;
+
+        hggcStream_t stream;
+        jit::LaunchArgs launch_args;
+    };
+
+    static std::string generate_impl(const Args& args) {
+        return fmt::format(R"(
+#include <deep_ep/legacy/impls/internode_ll_direct.cuh>
+
+using namespace deep_ep::legacy::internode_ll;
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&dispatch_direct<{}, {}, {}, {}>);
+}}
+)",
+            kCompiledBackendTypeName,
+            args.quant_type,
+            args.hidden,
+            args.enable_profiler ? "true" : "false");
+    }
+
+    static void launch_impl(const jit::KernelHandle& kernel_handle,
+                            const jit::LaunchConfigHandle& /*config_unused*/,
+                            const Args& args) {
+        const auto kernel = jit::get_driver_function(kernel_handle);
+        const auto& la = args.launch_args;
+        const auto stream = args.stream;
+
+        LegacyDispatchConfig dispatch_config{};
+        dispatch_config.dispatch_policy = LEGACY_DISPATCH_MASK_ADAPTIVE;
+        dispatch_config.one_batch_per_ce = 1;
+        dispatch_config.num_blocks = la.grid_dim.first;
+        EP_HOST_ASSERT(set_dispatch_strategy(kernel, &dispatch_config) == 0);
+
+        auto& env_cache = getKernelEnvCache();
+        HGlaunchConfigAD config = {
+            static_cast<unsigned>(la.grid_dim.first), 1, 1,  // grid dims
+            static_cast<unsigned>(la.num_threads), 1, 1,      // block dims
+            0,                                                 // shared mem
+            stream,                                            // stream
+            nullptr, 0                                         // attrs (set below)
+        };
+        HGlaunchAttributeAD attr[2];
+        attr[0].id = HGAD_LAUNCH_ATTRIBUTE_COOPERATIVE;
+        attr[0].value.cooperative = 1;
+        attr[1].id = HGAD_LAUNCH_ATTRIBUTE_YIELD_MULTIPROCESSOR;
+        attr[1].value.yieldMultiprocessor = env_cache.disperse ?
+                                        HGAD_YIELD_MULTIPROCESSOR_DISPERSE : HGAD_YIELD_MULTIPROCESSOR_NONE;
+        config.attrs = attr;
+        config.numAttrs = 2;
+
+        auto comm_handle = active_backend_handle();
+        void* comm_handle_ptr = (void*)&comm_handle;
+        void* kernel_args[] = {
+            (void*)&args.packed_recv_x,
+            (void*)&args.packed_recv_x_scales,
+            (void*)&args.packed_recv_src_info,
+            (void*)&args.packed_recv_layout_range,
+            (void*)&args.packed_recv_count,
+            (void*)&args.cumulative_local_expert_recv_stats,
+            (void*)&args.dispatch_wait_recv_cost_stats,
+            (void*)&args.rdma_recv_count,
+            (void*)&args.rdma_recv_begin,
+            (void*)&args.rdma_packed_recv_count,
+            (void*)&args.rdma_packed_recv_x_scales,
+            (void*)&args.staging_buffer,
+            (void*)&args.x,
+            (void*)&args.topk_idx,
+            (void*)&args.atomic_counter_per_expert,
+            (void*)&args.atomic_finish_counter_per_expert,
+            (void*)&args.begin_cache_per_expert,
+            (void*)&args.next_clean,
+            (void*)&args.num_next_clean_count,
+            (void*)&args.num_tokens,
+            (void*)&args.num_max_dispatch_tokens_per_rank,
+            (void*)&args.num_topk,
+            (void*)&args.num_experts,
+            (void*)&args.rank,
+            (void*)&args.num_ranks,
+            (void*)&args.num_warp_groups,
+            (void*)&args.round_scale,
+            (void*)&args.all_warps_send,
+            (void*)&args.phases,
+            (void*)&args.profiler_info,
+            comm_handle_ptr
+        };
+
+        auto launch_ret = hgLaunchKernelExAD(&config, kernel, kernel_args, nullptr);
+        if (launch_ret != 0) {
+            fprintf(stderr, "[JIT LAUNCH] hgLaunchKernelExAD dispatch_direct failed: %d, grid=%d block=%d\n",
+                    launch_ret, la.grid_dim.first, la.num_threads);
+        }
+        HGGC_DRIVER_CHECK(launch_ret);
+    }
+};
+
 } // namespace deep_ep::legacy::internode_ll

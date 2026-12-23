@@ -12,6 +12,30 @@
 
 namespace deep_ep::jit {
 
+// Emit exactly one entry point per module, including for headers shared by
+// several helpers. Track its transitive includes just like LaunchRuntime.
+inline std::shared_ptr<KernelRuntime> build_kernel(const char* name, const char* header,
+                                                    const std::string& entry, bool init_sailshmem = false) {
+    const auto hash = include_parser->get_hash_value_by_path(IncludeParser::library_include_path / header);
+    const auto code = fmt::format(R"(// Includes' hash value: {}
+#include <{}>
+
+static void __instantiate_kernel() {{
+    auto ptr = reinterpret_cast<void*>(&{});
+}}
+)", hash, header, entry);
+    return compiler->build(name, code, init_sailshmem, /*skip_rdc=*/!init_sailshmem);
+}
+
+// Launch on the caller's stream, including the default stream during backend init.
+template <typename... Args>
+inline void launch_simple(const KernelHandle& kernel, hggcStream_t stream,
+                          int blocks, int threads, int smem, Args... args) {
+    auto config = construct_launch_config(kernel, stream, smem, dim3(blocks), dim3(threads),
+                                          1, /*cooperative=*/false, /*enable_pdl=*/false);
+    EP_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, args...));
+}
+
 struct LaunchArgs {
     std::pair<int, int> grid_dim;
     int num_threads;
