@@ -18,6 +18,7 @@
 #include <deep_ep/legacy/common/backend_traits.cuh>
 
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
+#include <functional>
 #include <pccl.h>
 #include <pccl_device.h>
 
@@ -38,6 +39,11 @@ enum LegacyBackendKind : int {
 };
 
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
+
+namespace internode_ll {
+using GinWorldBarrier = std::function<void(hggcStream_t, const ActiveBackend::Handle&)>;
+GinWorldBarrier prepare_gin_world_barrier();
+}  // namespace internode_ll
 
 // Device-side GIN handles, published once by Buffer::sync() (which owns the comm /
 // dev-comm / window) and read by the JIT launchers. A process-wide
