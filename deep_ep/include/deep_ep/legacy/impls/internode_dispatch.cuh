@@ -27,6 +27,8 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
          void** buffer_ptrs, int num_max_nvl_chunked_send_tokens, int num_max_nvl_chunked_recv_tokens,
          int rank, int num_ranks, uint64_t timeout_cycles, int recv_scale_token_stride, int recv_scale_hidden_stride,
          typename Backend::Handle comm_handle) {
+    constexpr bool kUseCachedFastPath = kCachedMode && kNumRDMARanks == 2 && kNumRanksPerNode == 8;
+
     enum class WarpRole {
         kRDMASender,
         kRDMASenderCoordinator,
@@ -221,12 +223,47 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
             EP_DEVICE_ASSERT(num_topk_ranks <= kNumTopkRDMARanks);
 
             // Copy `x` into symmetric send buffer
-            auto st_broadcast = [=](const int key, const int4& value) {
-                #pragma unroll
-                for (int j = 0; j < num_topk_ranks; ++ j)
-                    st_na_global(reinterpret_cast<int4*>(dst_send_buffers[j]) + key, value);
-            };
-            UNROLLED_WARP_COPY(5, lane_id, hidden_int4, 0, x + token_idx * hidden_int4, ld_nc_global, st_broadcast);
+            if constexpr (kUseCachedFastPath) {
+                // Even a remote node's send ring is local until the RDMA put.
+                // Load each tile once and reuse its registers for both rings.
+                const auto src = x + static_cast<int64_t>(token_idx) * hidden_int4;
+                int offset = 0;
+                auto pack = [&](auto unroll) {
+                    constexpr int U = decltype(unroll)::value;
+                    for (; offset + 32 * U <= hidden_int4; offset += 32 * U) {
+                        uint4 data[U];
+                        #pragma unroll
+                        for (int u = 0; u < U; ++u)
+                            BulkFetch128CG(data[u], src + offset + u * 32);
+                        #pragma unroll
+                        for (int d = 0; d < kNumRDMARanks; ++d) {
+                            if (d < num_topk_ranks) {
+                                auto dst = reinterpret_cast<int4*>(dst_send_buffers[d]) + offset;
+                                #pragma unroll
+                                for (int u = 0; u < U; ++u)
+                                    LocalStore128CG(dst + u * 32, data[u]);
+                            }
+                        }
+                    }
+                };
+                pack(std::integral_constant<int, 4>{});
+                pack(std::integral_constant<int, 1>{});
+                if (offset + lane_id < hidden_int4) {
+                    const int idx = offset + lane_id;
+                    const int4 v = __ldcg(src + idx);
+                    #pragma unroll
+                    for (int d = 0; d < kNumRDMARanks; ++d)
+                        if (d < num_topk_ranks)
+                            st_cg_global<int4>(reinterpret_cast<int4*>(dst_send_buffers[d]) + idx, v);
+                }
+            } else {
+                auto st_broadcast = [=](const int key, const int4& value) {
+                    #pragma unroll
+                    for (int j = 0; j < num_topk_ranks; ++ j)
+                        st_na_global(reinterpret_cast<int4*>(dst_send_buffers[j]) + key, value);
+                };
+                UNROLLED_WARP_COPY(5, lane_id, hidden_int4, 0, x + token_idx * hidden_int4, ld_nc_global, st_broadcast);
+            }
             #pragma unroll
             for (int i = 0; i < num_topk_ranks; ++ i)
                 dst_send_buffers[i] = reinterpret_cast<int4*>(dst_send_buffers[i]) + hidden_int4;
