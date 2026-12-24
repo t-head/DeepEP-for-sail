@@ -378,7 +378,9 @@ def test_main(args, num_sms: int, local_rank: int, num_local_ranks: int, num_ran
             for rdma_chunk_size in range(4, 33, 4):
                 config = deep_ep.Config(num_sms, nvl_chunk_size, nvl_buffer_size, rdma_chunk_size, rdma_buffer_size)
                 tune_args = {'x': current_x, 'handle': dispatch_handle, 'config': config}
-                t, notify_t = bench_kineto(lambda: buffer.dispatch(**tune_args), ('dispatch', 'notify'), barrier_comm_profiling=True, suppress_kineto_output=True, args=args)
+                t, notify_t = bench_kineto(lambda: buffer.dispatch(**tune_args),
+                                           ('::internode::dispatch<', '::internode::cached_notify<'),
+                                           barrier_comm_profiling=True, suppress_kineto_output=True, args=args)
                 if t < best_time:
                     best_time, best_results = t, (num_sms, nvl_chunk_size, rdma_chunk_size, notify_t)
                 if local_rank == 0:
@@ -403,7 +405,9 @@ def test_main(args, num_sms: int, local_rank: int, num_local_ranks: int, num_ran
         for rdma_chunk_size in range(12 if num_nodes == 2 else 8, 33, 4):
             config = deep_ep.Config(num_sms, nvl_chunk_size, nvl_buffer_size, rdma_chunk_size, rdma_buffer_size)
             tune_args = {'x': recv_x, 'handle': combine_handle, 'config': config}
-            t, notify_t = bench_kineto(lambda: buffer.combine(**tune_args), ('combine', 'notify'), barrier_comm_profiling=True, suppress_kineto_output=True, args=args)
+            t, notify_t = bench_kineto(lambda: buffer.combine(**tune_args),
+                                       ('::internode::combine<', '::internode::cached_notify<'),
+                                       barrier_comm_profiling=True, suppress_kineto_output=True, args=args)
             if local_rank == 0:
                 print(f'[tuning] SMs {num_sms}, NVL chunk {nvl_chunk_size}, RDMA chunk {rdma_chunk_size}, transmit: {t * 1e6:.2f} us, notify: {notify_t * 1e6:.2f} us, BW: {combine_bf16_rdma_recv_bytes / 1e9 / t:.2f} GB/s (RDMA), {combine_bf16_nvl_send_bytes / 1e9 / t:.2f} GB/s (NVL) ', flush=True)
                 if t < best_time:
