@@ -295,7 +295,7 @@ public:
     }
 
     ~Buffer() noexcept(false) {
-        if (not explicitly_destroy) {
+        if (not explicitly_destroy and not destroyed) {
             destroy();
         } else if (not destroyed) {
             printf("WARNING: destroy() was not called before DeepEP buffer destruction, which can leak resources.\n");
@@ -488,22 +488,22 @@ public:
         HGGC_CHECK(hggcDeviceSynchronize());
 
         if (num_nvl_bytes > 0) {
-            // Barrier
-            intranode::barrier(barrier_signal_ptrs_gpu, nvl_rank, num_nvl_ranks, comm_stream, timeout_cycles);
-            HGGC_CHECK(hggcDeviceSynchronize());
-
-            // Close remote IPC
+            // Failed LL setup already synchronized all ranks. Avoid a second
+            // JIT compilation during rollback if the compiler is unavailable.
             if (is_available()) {
-                for (int i = 0; i < num_nvl_ranks; ++ i) if (i != nvl_rank)
-                    shared_memory_allocator.close_mem_handle(buffer_ptrs[i]);
+                intranode::barrier(barrier_signal_ptrs_gpu, nvl_rank, num_nvl_ranks, comm_stream, timeout_cycles);
+                HGGC_CHECK(hggcDeviceSynchronize());
             }
+            for (int i = 0; i < num_nvl_ranks; ++ i)
+                if (i != nvl_rank && buffer_ptrs[i] != nullptr)
+                    shared_memory_allocator.close_mem_handle(buffer_ptrs[i]);
 
             // Free local buffer and error flag
             shared_memory_allocator.free(buffer_ptrs[nvl_rank]);
         }
 
-        // Free RDMA backend
-        if (num_rdma_bytes > 0) {
+        // A failed host library init has no symmetric buffer to tear down.
+        if (rdma_buffer_ptr != nullptr) {
             HGGC_CHECK(hggcDeviceSynchronize());
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
             // GIN is async RDMA: drain all in-flight ops and globally align
@@ -625,6 +625,14 @@ public:
 
             // Allocate
             rdma_buffer_ptr = sailshmem::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+            if (low_latency_mode) {
+                try {
+                    sailshmem::prepare_low_latency(rdma_buffer_ptr, num_rdma_bytes, num_sailshmem_ranks);
+                } catch (...) {
+                    destroy();
+                    throw;
+                }
+            }
 
             // check if mnnvl case
             for (int i = 0; i < num_ranks; i++) {
