@@ -32,12 +32,15 @@ void clean_low_latency_buffer(int64_t* clean_0, int num_clean_count_0,
 }
 
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
-void gin_world_barrier(hggcStream_t stream) {
+GinWorldBarrier prepare_gin_world_barrier() {
     const auto runtime = jit::build_kernel("legacy_gin_world_barrier", kUtilsHeader,
         fmt::format("deep_ep::legacy::internode_ll::gin_world_barrier_kernel<deep_ep::legacy::ActiveBackend, {}>",
                     kBarrierThreads));
-    launch_cooperative(jit::get_driver_function(runtime->kernel), stream, 1, kBarrierThreads,
-                       active_backend_handle());
+    // Resolve the driver function now and keep its module alive for this buffer.
+    const auto kernel = jit::get_driver_function(runtime->kernel);
+    return [runtime, kernel](hggcStream_t stream, const ActiveBackend::Handle& handle) {
+        launch_cooperative(kernel, stream, 1, kBarrierThreads, handle);
+    };
 }
 #endif
 
