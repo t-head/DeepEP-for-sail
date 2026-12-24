@@ -477,44 +477,28 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
             auto src_rdma_head = __shfl_sync(0xffffffff, cached_rdma_channel_head, src_rdma_rank);
             auto src_rdma_tail = __shfl_sync(0xffffffff, cached_rdma_channel_tail, src_rdma_rank);
 
-            // Iterate over every token from the RDMA buffer
-            for (int i = src_rdma_head, num_tokens_sent = 0; i < src_rdma_tail; ++ i) {
-                auto rdma_slot_idx = i % num_max_rdma_chunked_recv_tokens;
-                void* shifted = rdma_channel_data.recv_buffer(src_rdma_rank) + rdma_slot_idx * num_bytes_per_rdma_token;
-                auto src_meta = ld_nc_global(reinterpret_cast<SourceMeta*>(static_cast<int8_t*>(shifted) + hidden_bytes));
-                lane_id == src_rdma_rank ? (num_tokens_to_recv_from_rdma -= 1) : 0;
-                bool is_in_dst_nvl_rank = src_meta.is_token_in_nvl_rank(dst_nvl_rank);
-                if (lane_id == src_rdma_rank) {
-                    auto cached_head = is_in_dst_nvl_rank ? rdma_nvl_token_idx : -1;
-                    rdma_nvl_token_idx += is_in_dst_nvl_rank;
-                    if (not kCachedMode)
-                        send_nvl_head[i * kNumRanksPerNode] = cached_head;
-                }
-                if (not is_in_dst_nvl_rank)
-                    continue;
-
-                // Get an empty slot
-                int dst_slot_idx = (cached_nvl_channel_tail ++) % num_max_nvl_chunked_recv_tokens;
-
-                // Copy data
+            // The source ring interleaves payload, source metadata, scales and optional
+            // routing data. Only the selected destination slots are contiguous.
+            auto copy_row = [&](void* shifted, int dst_slot_idx) {
 #ifndef BYPASS_ICN
                 __syncwarp();
                 RemoteBulkCopy<int4, 4>(reinterpret_cast<int4*>(shifted), nvl_channel_x.buffer() + dst_slot_idx * hidden_int4, hidden_int4, lane_id, target_rank != nvl_rank);
 #endif
 
-                shifted = static_cast<int4*>(shifted) + hidden_int4;
+                shifted = static_cast<int8_t*>(shifted) + hidden_bytes + sizeof(SourceMeta);
 
-                // Copy source meta
-                if (lane_id == 0)
-                    st_na_global(nvl_channel_src_meta.buffer() + dst_slot_idx, src_meta);
-                shifted = static_cast<SourceMeta*>(shifted) + 1;
-
-                // Copy `x_scales`
-                UNROLLED_WARP_COPY(1, lane_id, num_scales,
-                                   reinterpret_cast<kScaleType*>(nvl_channel_x_scales.buffer() + dst_slot_idx * num_scales),
-                                   reinterpret_cast<kScaleType*>(shifted),
-                                   ld_nc_global, st_na_global);
-                // mxfp4 still use float to update ptr
+                // NVL reserves float-sized slots even for packed scales. Copy pairs
+                // when both addresses are aligned, otherwise keep the native type.
+                auto scale_dst = nvl_channel_x_scales.buffer() + dst_slot_idx * num_scales;
+                if (kCachedMode && std::is_same_v<kScaleType, float> && num_scales % 2 == 0 &&
+                    ((reinterpret_cast<uintptr_t>(shifted) | reinterpret_cast<uintptr_t>(scale_dst)) & 7) == 0) {
+                    for (int j = lane_id; j < num_scales / 2; j += 32)
+                        st_na_global(reinterpret_cast<int64_t*>(scale_dst) + j,
+                                     ld_nc_global(reinterpret_cast<const int64_t*>(shifted) + j));
+                } else {
+                    UNROLLED_WARP_COPY(1, lane_id, num_scales, reinterpret_cast<kScaleType*>(scale_dst),
+                                       reinterpret_cast<kScaleType*>(shifted), ld_nc_global, st_na_global);
+                }
                 shifted = static_cast<float*>(shifted) + num_scales;
 
                 // Copy `topk_idx` and `topk_weights`
@@ -531,10 +515,80 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
                     weight_value = idx_value >= 0 ? weight_value : 0.0f;
                     st_na_global(nvl_channel_topk_weights.buffer() + dst_slot_idx * num_topk + lane_id, weight_value);
                 }
+            };
 
-                // In case of insufficient NVL buffers, early stopping
-                if ((++ num_tokens_sent) == num_max_nvl_chunked_send_tokens)
-                    src_rdma_tail = i + 1;
+            if constexpr (kCachedMode) {
+                auto records = rdma_channel_data.recv_buffer(src_rdma_rank);
+                const int src_capacity = num_max_rdma_chunked_recv_tokens;
+                const int dst_capacity = num_max_nvl_chunked_recv_tokens;
+                int first_src = src_rdma_head % src_capacity;
+                int first_dst = cached_nvl_channel_tail % dst_capacity;
+                int cursor = src_rdma_head, room = num_max_nvl_chunked_send_tokens;
+                while (cursor < src_rdma_tail && room > 0) {
+                    // One lane per record. One subtraction suffices even for a short ring.
+                    const int scan = min(min(32, src_capacity), src_rdma_tail - cursor);
+                    auto record = [&](int offset) {
+                        int slot = first_src + offset;
+                        if (slot >= src_capacity)
+                            slot -= src_capacity;
+                        return records + static_cast<int64_t>(slot) * num_bytes_per_rdma_token;
+                    };
+                    SourceMeta meta;
+                    bool hit = false;
+                    if (lane_id < scan) {
+                        meta = ld_nc_global(reinterpret_cast<const SourceMeta*>(record(lane_id) + hidden_bytes));
+                        hit = meta.is_token_in_nvl_rank(dst_nvl_rank);
+                    }
+                    const unsigned hits = __ballot_sync(0xffffffff, hit);
+                    const int pos = __popc(hits & ((1u << lane_id) - 1));
+                    const bool accept = hit && pos < room;
+                    unsigned mask = __ballot_sync(0xffffffff, accept);
+                    const int count = __popc(mask);
+                    // When the chunk fills, leave later records for the next chunk.
+                    const int consumed = count == room ? 32 - __clz(mask) : scan;
+                    if (accept) {
+                        int slot = first_dst + pos;
+                        if (slot >= dst_capacity)
+                            slot -= dst_capacity;
+                        st_na_global(nvl_channel_src_meta.buffer() + slot, meta);
+                    }
+                    while (mask) {
+                        copy_row(record(__ffs(mask) - 1), first_dst);
+                        mask &= mask - 1;
+                        if (++first_dst == dst_capacity)
+                            first_dst = 0;
+                    }
+                    first_src += consumed;
+                    if (first_src >= src_capacity)
+                        first_src -= src_capacity;
+                    cursor += consumed;
+                    cached_nvl_channel_tail += count;
+                    room -= count;
+                }
+                if (lane_id == src_rdma_rank)
+                    num_tokens_to_recv_from_rdma -= cursor - src_rdma_head;
+                src_rdma_tail = cursor;
+                __syncwarp();
+            } else {
+                // Handle creation also records a head for every source record, including misses.
+                for (int i = src_rdma_head, sent = 0; i < src_rdma_tail; ++i) {
+                    auto shifted = rdma_channel_data.recv_buffer(src_rdma_rank) +
+                                   static_cast<int64_t>(i % num_max_rdma_chunked_recv_tokens) * num_bytes_per_rdma_token;
+                    auto meta = ld_nc_global(reinterpret_cast<SourceMeta*>(shifted + hidden_bytes));
+                    const bool hit = meta.is_token_in_nvl_rank(dst_nvl_rank);
+                    if (lane_id == src_rdma_rank) {
+                        --num_tokens_to_recv_from_rdma;
+                        send_nvl_head[i * kNumRanksPerNode] = hit ? rdma_nvl_token_idx++ : -1;
+                    }
+                    if (!hit)
+                        continue;
+                    const int slot = cached_nvl_channel_tail++ % num_max_nvl_chunked_recv_tokens;
+                    copy_row(shifted, slot);
+                    if (lane_id == 0)
+                        st_na_global(nvl_channel_src_meta.buffer() + slot, meta);
+                    if (++sent == num_max_nvl_chunked_send_tokens)
+                        src_rdma_tail = i + 1;
+                }
             }
 
             // Sync head index
