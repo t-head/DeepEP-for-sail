@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 34118211,
+    "base_ref": "main",
+    "head_sha": "7072bcaa5f3028f931f02d02ba5f29e2e12c8016",
+    "input_fingerprint": "65bd308699d5c5e3f22c10c11309808bc513c5f393646230764a5d605749562c",
+    "omitted_patches": [],
+    "pr_number": 54,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "other"
+      ],
+      "reason": "Primary scope is shared test/benchmark infrastructure: tests/legacy/utils.py rewrites bench_kineto to run warmup outside profiling, synchronize CUDA, and validate/filter raw CUDA device events from prof.events() with stricter sample-count and duration checks, which is utility behavior outside library communication/runtime/provider code. Supporting changes in tests/legacy/test_bench_kineto.py add host-side unit coverage for this utility contract, and tests/legacy/test_internode.py only updates internode kernel-name match strings to align with the new utility validation rather than changing V1 internode transport logic itself."
+    },
+    "run_number": 181
+  },
+  "pending_run_id": 51556247189,
+  "reviewers": {
+    "other": 340521072
+  }
+}
