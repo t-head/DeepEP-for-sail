@@ -11,6 +11,23 @@ namespace deep_ep {
 namespace legacy {
 namespace internode {
 
+// Keep printf argument packing out of the register-intensive forwarding loop.
+static __device__ __noinline__ void report_dispatch_rdma_timeout(
+        int channel_id, int rdma_rank, int nvl_rank, int peer, int lane_id,
+        int head, int tail, int remaining, int returned) {
+    printf("DeepEP dispatch forwarder timeout (RDMA check), channel: %d, RDMA: %d, nvl: %d, peer: %d, "
+           "src RDMA lane: %d, head: %d, tail: %d, remaining: %d, returned: %d\n",
+           channel_id, rdma_rank, nvl_rank, peer, lane_id, head, tail, remaining, returned);
+}
+
+static __device__ __noinline__ void report_dispatch_nvl_timeout(
+        int channel_id, int rdma_rank, int nvl_rank, int src, int dst_nvl_rank,
+        int dst_head, int dst_tail, int count, int dst_cap) {
+    printf("DeepEP dispatch forwarder timeout (NVL check), channel: %d, RDMA: %d, nvl: %d, src RDMA: %d, "
+           "dst NVL: %d, head: %d, tail: %d, count: %d, capacity: %d\n",
+           channel_id, rdma_rank, nvl_rank, src, dst_nvl_rank, dst_head, dst_tail, count, dst_cap);
+}
+
 template <typename Backend, bool kLowLatencyMode, int kNumRDMARanks, bool kCachedMode,
           int kNumDispatchRDMASenderWarps, int kNumRanksPerNode, typename kScaleType, int kNumTopkRDMARanks = get_num_topk_rdma_ranks(kNumRDMARanks)>
 __global__ void __launch_bounds__(((kNumDispatchRDMASenderWarps + 1 + kNumRanksPerNode) * 32), 1)
@@ -28,6 +45,11 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
          int rank, int num_ranks, uint64_t timeout_cycles, int recv_scale_token_stride, int recv_scale_hidden_stride,
          typename Backend::Handle comm_handle) {
     constexpr bool kUseCachedFastPath = kCachedMode && kNumRDMARanks == 2 && kNumRanksPerNode == 8;
+#ifndef BYPASS_ICN
+    constexpr bool kUseCooperativeForwarder = kUseCachedFastPath;
+#else
+    constexpr bool kUseCooperativeForwarder = false;
+#endif
 
     enum class WarpRole {
         kRDMASender,
@@ -424,6 +446,183 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
         }
         __syncwarp();
 
+        if constexpr (kUseCooperativeForwarder) {
+            // One forwarding warp per local rank. Warp zero selects the source
+            // and returns credits after the batch drains.
+            auto rendezvous = []() {
+                asm volatile("ppu.bar.sync 1, %0;" :: "r"(kNumRanksPerNode * WARP_SIZE) : "memory");
+            };
+            static_assert(kNumRanksPerNode > 0 && kNumRanksPerNode <= WARP_SIZE);
+            constexpr unsigned full = 0xffffffffu;
+            constexpr unsigned kLocalRankMask = full >> (WARP_SIZE - kNumRanksPerNode);
+            __shared__ int batch_src, batch_start, batch_size;
+            __shared__ int route[WARP_SIZE];  // One destination mask per token.
+
+            __shared__ int base_slot[kNumRanksPerNode];
+            __shared__ unsigned dst_hits[kNumRanksPerNode];
+            __shared__ int4* x_base[kNumRanksPerNode];
+            __shared__ float* scales_base[kNumRanksPerNode];
+            if (lane_id == 0) {
+                x_base[dst_nvl_rank] = nvl_channel_x.buffer();
+                scales_base[dst_nvl_rank] = nvl_channel_x_scales.buffer();
+            }
+            const int src_cap = num_max_rdma_chunked_recv_tokens;
+            const int dst_cap = num_max_nvl_chunked_recv_tokens;
+            const int limit = min(WARP_SIZE, num_max_nvl_chunked_send_tokens);
+            int peer = rdma_rank, head = 0, tail = 0, returned = 0;
+            int dst_head = 0, dst_tail = 0;
+            while (true) {
+                if (warp_id == 0) {
+                    int n = 0, first = 0;
+                    if (__any_sync(full, num_tokens_to_recv_from_rdma > 0)) {
+                        start_time = clock64();
+                        do {
+                            peer = (peer + 1) % kNumRDMARanks;
+                            if (lane_id == peer && num_tokens_to_recv_from_rdma > 0 && head == tail)
+                                tail = comm.load_rdma_channel_tail(rdma_channel_tail.buffer(peer), tail);
+                            n = min(limit, __shfl_sync(full, tail - head, peer));
+                            if (clock64() - start_time > timeout_cycles) {
+                                if (lane_id < kNumRDMARanks)
+                                    report_dispatch_rdma_timeout(channel_id, rdma_rank, nvl_rank, peer, lane_id,
+                                                                 head, tail, num_tokens_to_recv_from_rdma, returned);
+                                trap();
+                            }
+                        } while (!n);
+                        first = __shfl_sync(full, head, peer) % src_cap;
+                        if (lane_id < n) {
+                            int slot = first + lane_id;
+                            if (slot >= src_cap)
+                                slot -= src_cap;
+                            auto row = rdma_channel_data.recv_buffer(peer) + static_cast<int64_t>(slot) * num_bytes_per_rdma_token;
+                            route[lane_id] = ld_nc_global(reinterpret_cast<SourceMeta*>(row + hidden_bytes)).is_token_in_nvl_rank_bits;
+                        }
+                    }
+                    if (lane_id == 0) {
+                        batch_src = peer;
+                        batch_start = first;
+                        batch_size = n;
+                    }
+                }
+                rendezvous();
+                const int n = batch_size;
+                if (!n)
+                    break;
+                const int src = batch_src;
+                // Reserve in RDMA order, independently for each NVL ring.
+                const int bits = lane_id < n ? route[lane_id] : 0;
+                const bool hit = (bits >> dst_nvl_rank) & 1;
+                const unsigned hits = __ballot_sync(full, hit);
+                const int count = __popc(hits);
+                const int first = dst_tail % dst_cap;
+                if (lane_id == 0) {
+                    start_time = clock64();
+                    while (dst_tail - dst_head + count > dst_cap) {
+                        dst_head = ld_volatile_global(nvl_channel_head.buffer());
+                        if (clock64() - start_time > timeout_cycles) {
+                            report_dispatch_nvl_timeout(channel_id, rdma_rank, nvl_rank, src, dst_nvl_rank,
+                                                        dst_head, dst_tail, count, dst_cap);
+                            trap();
+                        }
+                    }
+                    base_slot[dst_nvl_rank] = first;
+                    dst_hits[dst_nvl_rank] = hits;
+                }
+                __syncwarp();
+                if (hit) {
+                    int slot = first + __popc(hits & ((1u << lane_id) - 1));
+                    if (slot >= dst_cap)
+                        slot -= dst_cap;
+                    SourceMeta meta;
+                    meta.src_rdma_rank = src;
+                    meta.is_token_in_nvl_rank_bits = bits;
+                    st_na_global(nvl_channel_src_meta.buffer() + slot, meta);
+                }
+                rendezvous();
+                // Lane d holds the pointers for local rank d. Broadcast each
+                // selected pointer to the warp and reuse the loaded data.
+                for (int i = warp_id; i < n; i += kNumRanksPerNode) {
+                    int slot = batch_start + i;
+                    if (slot >= src_cap)
+                        slot -= src_cap;
+                    auto row = rdma_channel_data.recv_buffer(src) + static_cast<int64_t>(slot) * num_bytes_per_rdma_token;
+                    const unsigned targets = static_cast<unsigned>(route[i]) & kLocalRankMask;
+                    const int d = static_cast<unsigned>(lane_id) % kNumRanksPerNode;
+                    int dst = base_slot[d] + __popc(dst_hits[d] & ((1u << i) - 1));
+                    if (dst >= dst_cap)
+                        dst -= dst_cap;
+                    auto x_ptr = x_base[d] + static_cast<int64_t>(dst) * hidden_int4;
+                    auto scale_ptr = reinterpret_cast<kScaleType*>(scales_base[d] + dst * num_scales);
+                    auto broadcast = [&](uintptr_t p, int to) {
+                        unsigned lo = __shfl_sync(full, static_cast<unsigned>(p), to);
+                        unsigned hi = __shfl_sync(full, static_cast<unsigned>(p >> 32), to);
+                        return static_cast<uintptr_t>(lo) | (static_cast<uintptr_t>(hi) << 32);
+                    };
+                    const int4* payload = reinterpret_cast<const int4*>(row);
+                    int j = 0;
+                    auto broadcast_tile = [&](auto unroll) {
+                        constexpr int U = decltype(unroll)::value;
+                        for (; j + 32 * U <= hidden_int4; j += 32 * U) {
+                            uint4 data[U];
+                            #pragma unroll
+                            for (int u = 0; u < U; ++u)
+                                BulkFetch128CG(data[u], payload + j + u * 32);
+                            for (unsigned m = targets; m; m &= m - 1) {
+                                int to = __ffs(m) - 1;
+                                auto out = reinterpret_cast<int4*>(broadcast(reinterpret_cast<uintptr_t>(x_ptr), to));
+                                #pragma unroll
+                                for (int u = 0; u < U; ++u) {
+                                    if (to == nvl_rank)
+                                        LocalStore128CG(out + j + u * 32, data[u]);
+                                    else
+                                        RemoteStore128CG(out + j + u * 32, data[u]);
+                                }
+                            }
+                        }
+                    };
+                    broadcast_tile(std::integral_constant<int, 4>{});
+                    broadcast_tile(std::integral_constant<int, 1>{});
+                    if (j < hidden_int4) {
+                        int4 v;
+                        if (j + lane_id < hidden_int4)
+                            v = __ldcg(payload + j + lane_id);
+                        for (unsigned m = targets; m; m &= m - 1) {
+                            auto out = reinterpret_cast<int4*>(broadcast(reinterpret_cast<uintptr_t>(x_ptr), __ffs(m) - 1));
+                            if (j + lane_id < hidden_int4)
+                                st_cg_global<int4>(out + j + lane_id, v);
+                        }
+                    }
+                    auto scales = reinterpret_cast<const kScaleType*>(row + hidden_bytes + sizeof(SourceMeta));
+                    for (int k = 0; k < num_scales; k += 32) {
+                        kScaleType v{};
+                        if (k + lane_id < num_scales)
+                            v = ld_nc_global(scales + k + lane_id);
+                        for (unsigned m = targets; m; m &= m - 1) {
+                            auto out = reinterpret_cast<kScaleType*>(broadcast(reinterpret_cast<uintptr_t>(scale_ptr), __ffs(m) - 1));
+                            if (k + lane_id < num_scales)
+                                st_na_global(out + k + lane_id, v);
+                        }
+                    }
+                }
+                // No destination may expose a partially written batch, and
+                // the producer must not reuse a row while a worker reads it.
+                memory_fence();
+                rendezvous();
+                dst_tail += count;
+                if (lane_id == 0 && count)
+                    st_release_sys_global(nvl_channel_tail.buffer(), dst_tail);
+                if (warp_id == 0 && lane_id == peer) {
+                    head += n;
+                    num_tokens_to_recv_from_rdma -= n;
+                    if (head - returned >= num_max_rdma_chunked_send_tokens) {
+                        comm.rdma_channel_head_notify(rdma_channel_head.buffer(rdma_rank),
+                                                      head, static_cast<int64_t>(head - returned), peer, false);
+                        returned = head;
+                    }
+                }
+            }
+            return;
+        }
+
         // Shift cached head
         send_nvl_head += src_rdma_channel_prefix * kNumRanksPerNode + dst_nvl_rank;
 
@@ -606,6 +805,8 @@ dispatch(int4* recv_x, void* recv_x_scales, int64_t* recv_topk_idx, float* recv_
         if (lane_id == 0)
             forward_channel_retired[dst_nvl_rank] = true;
     } else if (warp_role == WarpRole::kForwarderCoordinator) {
+        if constexpr (kUseCooperativeForwarder)
+            return;  // Warp zero returns credits after all workers have drained.
         // Extra warps for forwarder coordinator should exit directly
         if (target_rank > 0)
             return;
