@@ -7,16 +7,21 @@ namespace deep_ep::legacy::eic {
 
 #ifdef __HGGC_ARCH__
 
-// Backend payload flags are interpreted by the selected provider only.
-constexpr uint32_t kPutImmediate = 1u << 1;
+// The dispatch marker selects EIC paths independently of data batching.
+constexpr uint32_t kPutDispatch = 1u << 2;
 constexpr uint64_t kRecvCqBatch = 32;
+constexpr uint8_t kDisableEvenPaths = 0x50;
+constexpr uint8_t kDisableOddPaths = 0xa0;
 
-// Short dispatches amortize publication with the real message-index batch.
-// Longer dispatches publish early to overlap sends with payload preparation.
-// This only selects payload publication: the terminal notification always
-// flushes pending requests, including a short or partial batch.
-__device__ static __forceinline__ uint32_t ll_dispatch_put_flags(int num_tokens) {
-    return num_tokens <= 8 ? 0u : kPutImmediate;
+__device__ static __forceinline__ uint32_t ll_dispatch_put_flags(int /*num_tokens*/) {
+    return kPutDispatch;
+}
+
+// With one PE per PPU and an even number of PEs per node, local and
+// global PE parity agree. SE bits 4..7 disable paths 0..3 respectively.
+__device__ static __forceinline__ void select_ll_paths(ibgda_eic_sqe &sqe, int pe) {
+    sqe.se |= (pe & 1) ? kDisableEvenPaths : kDisableOddPaths;
+    sqe.round_robin = 1;
 }
 
 __device__ static __forceinline__ void *
@@ -37,12 +42,14 @@ store_sqe(void *out, const ibgda_eic_sqe &sqe) {
 __device__ static __forceinline__ void
 write_put(nvshmemi_ibgda_device_qp_t *qp, uint64_t laddr,
           __be32 lkey, uint64_t raddr, __be32 rkey,
-          uint32_t bytes, uint64_t index, void *out) {
+          uint32_t bytes, uint64_t index, void *out, bool dispatch) {
     ibgda_eic_sqe sqe = {};
     sqe.opcode = IBGDA_EIC_WR_WRITE;
     sqe.length.sge_count = 1;
     sqe.ctrl = kIbgdaEicSgeFlag;
     sqe.se = kIbgdaEicEnableSe;
+    if (dispatch)
+        select_ll_paths(sqe, nvshmemi_device_state_d.node_mype);
     sqe.req_id = static_cast<uint16_t>(index);
     sqe.debug_order_id = static_cast<uint16_t>(index);
     sqe.local_cid = qp->qpn + kIbgdaEicCidOffset;
@@ -58,12 +65,14 @@ write_put(nvshmemi_ibgda_device_qp_t *qp, uint64_t laddr,
 __device__ static __forceinline__ void
 write_write_imm(nvshmemi_ibgda_device_qp_t *qp, uint32_t value,
                 uint64_t raddr, __be32 rkey, uint64_t index,
-                void *out) {
+                void *out, int path_pe) {
     ibgda_eic_sqe sqe = {};
     sqe.opcode = IBGDA_EIC_WR_WRITE_IMM;
     sqe.length.inline_length = sizeof(value);
     sqe.ctrl = kIbgdaEicInlineFlag;
     sqe.se = kIbgdaEicEnableSe;
+    if (path_pe >= 0)
+        select_ll_paths(sqe, path_pe);
     sqe.req_id = static_cast<uint16_t>(index);
     sqe.debug_order_id = static_cast<uint16_t>(index);
     sqe.local_cid = qp->qpn + kIbgdaEicCidOffset;
@@ -357,16 +366,11 @@ put_nbi_warp(nvshmemi_ibgda_device_qp_t *qp, uint64_t req_rptr,
     if (lane_id < static_cast<int>(count))
         write_put(qp, lane_laddr, lane_lkey, lane_raddr, lane_rkey,
                   lane_size, base + lane_id,
-                  get_wqe_ptr(qp, base + lane_id));
+                  get_wqe_ptr(qp, base + lane_id), (flags & kPutDispatch) != 0);
     __syncwarp();
-    if (lane_id == 0) {
-        // Dispatch can overlap network transfer with work before its grid-wide
-        // notification barrier. Combine retains message-index batching.
-        if (flags & kPutImmediate)
-            submit_requests<true, true>(qp, base, count, message_idx);
-        else
-            submit_requests<true, false>(qp, base, count, message_idx);
-    }
+    // Both LL data paths batch by message index. notify() flushes the tail.
+    if (lane_id == 0)
+        submit_requests<true, false>(qp, base, count, message_idx);
     __syncwarp();
 }
 
@@ -377,8 +381,15 @@ notify(nvshmemi_ibgda_device_qp_t *qp, void *rptr,
     uint64_t raddr;
     ibgda_get_rkey(reinterpret_cast<uint64_t>(rptr), dst_pe, &raddr, &rkey);
     const uint64_t base = reserve_wqes(qp, 1);
+    // Empty dispatches (-1) follow the destination. Nonempty dispatches
+    // follow the payload's source. Combine (+1) keeps the default paths.
+    int path_pe = -1;
+    if (value == -1)
+        path_pe = dst_pe;
+    else if (value < -1)
+        path_pe = nvshmemi_device_state_d.node_mype;
     write_write_imm(qp, static_cast<uint32_t>(value), raddr, rkey,
-                    base, get_wqe_ptr(qp, base));
+                    base, get_wqe_ptr(qp, base), path_pe);
     // Force publication of the notification and preceding batched payloads.
     // The LL receiver observes WRITE_IMM; the sender need not wait for completion.
     // post_send retains on-demand CQ progress independently of this notification.
