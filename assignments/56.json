@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 50413084,
+    "base_ref": "main",
+    "head_sha": "efcc7eb8e098ef1a041a46e9c33189b3bd8b1574",
+    "input_fingerprint": "804ec4000bc95d7e1bdf8df577f5b8b70d3c1676cea903d03adf0f0c072302ce",
+    "omitted_patches": [],
+    "pr_number": 56,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "v2-non-hybrid"
+      ],
+      "reason": "Primary change is a new non-hybrid V2 combine transport path: `csrc/elastic/buffer.hpp` routes ordinary non-expanded combine through `launch_copy_engine_combine(...)` under single-domain scale-up constraints, and `csrc/kernels/elastic/copy_engine.hpp` implements peer-row CE copy batching into the shared receive layout. Supporting protocol changes in `deep_ep/include/deep_ep/impls/dispatch.cuh` (retained per-rank offsets/flags) and `deep_ep/include/deep_ep/impls/combine_reduce_epilogue.cuh` plus `csrc/kernels/elastic/combine.hpp` (compact CE receive offsets/slot-index reduction path) are all specific to that non-hybrid compact-layout combine behavior."
+    },
+    "run_number": 200
+  },
+  "pending_run_id": 51712120751,
+  "reviewers": {
+    "v2-non-hybrid": 341354203
+  }
+}
