@@ -1025,9 +1025,7 @@ __device__ __forceinline__ void write_combine_recv_token_count(
 
 // `kSmemMaxLocalExperts` sizes one thing only: the shared, *local*-expert-indexed
 // prefix-sum array of the overlap send branch below. It is not a cap on
-// `num_experts`. Callers pass their own `kNumMaxLocalExperts` (declared locally in
-// the AOT and JIT combine launchers), which the host also turns into the overlap
-// branch's capacity.
+// `num_experts`. The host also uses this bound to check the overlap capacity.
 template <typename Backend, bool kUseFP8, bool kUseINT8, int kHidden, int kQuantSize, int kNumTopk, int kNumBlocksPerSm, int kSmemMaxLocalExperts, bool kOverlap, bool kIcnOnly, bool kCombineTokenBalanced = false, bool kEnableProfiler = false>
 __global__ __launch_bounds__(1024, kNumBlocksPerSm) void
 combine(void* combined_x,

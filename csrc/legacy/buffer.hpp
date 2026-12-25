@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <memory>
 #include <limits>
 #include <tuple>
@@ -75,11 +76,37 @@ private:
     // window (`pccl_mapped_window_ptr`). Compiled out entirely for a sailSHMEM
     // build so that no PCCL type ever appears in this translation unit.
     pcclComm_t pccl_comm = nullptr;
+    internode_ll::GinWorldBarrier gin_world_barrier;
     pcclDevComm_t pccl_dev_comm = {};
     pcclWindow_t pccl_window = nullptr;
     void* pccl_mapped_window_ptr = nullptr;
     void* pccl_raw_window_ptr = nullptr;
     int num_allocated_qps = 0;
+
+    void prepare_gin_barrier() {
+        std::exception_ptr failure;
+        try {
+            gin_world_barrier = internode_ll::prepare_gin_world_barrier();
+        } catch (...) {
+            failure = std::current_exception();
+        }
+
+        // Before creating the device communicator or window, agree on any
+        // local JIT failure using only the host communicator. Zero means success.
+        int status = failure ? rank + 1 : 0;
+        HGGC_CHECK(hggcMemcpyAsync(workspace, &status, sizeof(status), hggcMemcpyHostToDevice, comm_stream));
+        PCCL_CHECK(pcclAllReduce(workspace, workspace, 1, pcclInt32, pcclMax, pccl_comm, comm_stream));
+        HGGC_CHECK(hggcMemcpyAsync(&status, workspace, sizeof(status), hggcMemcpyDeviceToHost, comm_stream));
+        HGGC_CHECK(hggcStreamSynchronize(comm_stream));
+        if (status != 0) {
+            PCCL_CHECK(pcclCommDestroy(pccl_comm));
+            pccl_comm = nullptr;
+            destroy();
+            if (failure)
+                std::rethrow_exception(failure);
+            EP_HOST_ASSERT_MSG(false, "DeepEP GIN barrier setup failed on rank " << status - 1);
+        }
+    }
 #endif
 
     // Device info and communication
@@ -153,9 +180,7 @@ public:
             icn_use(icn_use),
             backend_kind(backend_kind),
             use_direct(get_use_direct() && is_icn_only(icn_use)) {
-        // The communication backend is fixed at build time (`DEEPEP_BACKEND`), so only
-        // one backend's kernels exist in this binary. Reject a mismatching request here
-        // instead of launching kernels that talk to the wrong transport.
+        // The JIT compiler and host extension must use the same build-time backend.
         EP_HOST_ASSERT(backend_kind == kCompiledBackendKind and
                        "Requested backend was not compiled into DeepEP; rebuild with DEEPEP_BACKEND=sailshmem|pccl_gin");
 
@@ -297,7 +322,7 @@ public:
     }
 
     ~Buffer() noexcept(false) {
-        if (not explicitly_destroy) {
+        if (not explicitly_destroy and not destroyed) {
             destroy();
         } else if (not destroyed) {
             printf("WARNING: destroy() was not called before DeepEP buffer destruction, which can leak resources.\n");
@@ -489,31 +514,34 @@ public:
         // Synchronize
         HGGC_CHECK(hggcDeviceSynchronize());
 
-        if (num_nvl_bytes > 0) {
-            // Barrier
-            intranode::barrier(barrier_signal_ptrs_gpu, nvl_rank, num_nvl_ranks, comm_stream, timeout_cycles);
-            HGGC_CHECK(hggcDeviceSynchronize());
-
-            // Close remote IPC
-            if (is_available()) {
-                for (int i = 0; i < num_nvl_ranks; ++ i) if (i != nvl_rank)
-                    shared_memory_allocator.close_mem_handle(buffer_ptrs[i]);
+        // Failed setup already coordinated rollback. A live GIN world barrier
+        // drains every context and synchronizes both local and remote peers
+        // before any IPC mappings are closed, without a cold JIT at teardown.
+        if (is_available()) {
+#ifdef DEEPEP_LEGACY_BACKEND_GIN
+            if (rdma_buffer_ptr != nullptr) {
+                barrier();
+                HGGC_CHECK(hggcDeviceSynchronize());
+            } else
+#endif
+            if (num_nvl_bytes > 0) {
+                intranode::barrier(barrier_signal_ptrs_gpu, nvl_rank, num_nvl_ranks, comm_stream, timeout_cycles);
+                HGGC_CHECK(hggcDeviceSynchronize());
             }
+        }
+        if (num_nvl_bytes > 0) {
+            for (int i = 0; i < num_nvl_ranks; ++ i)
+                if (i != nvl_rank && buffer_ptrs[i] != nullptr)
+                    shared_memory_allocator.close_mem_handle(buffer_ptrs[i]);
 
             // Free local buffer and error flag
             shared_memory_allocator.free(buffer_ptrs[nvl_rank]);
         }
 
-        // Free RDMA backend
-        if (num_rdma_bytes > 0) {
+        // A failed host library init has no symmetric buffer to tear down.
+        if (rdma_buffer_ptr != nullptr) {
             HGGC_CHECK(hggcDeviceSynchronize());
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
-            // GIN is async RDMA: drain all in-flight ops and globally align
-            // ranks before teardown (mirrors sailSHMEM's barrier below).
-            // Without this, pcclDevCommDestroy can abort (SIGABRT) on
-            // in-flight GIN operations still accessing the window.
-            internode_ll::gin_world_barrier(at::cuda::getCurrentCUDAStream());
-            HGGC_CHECK(hggcDeviceSynchronize());
             PCCL_CHECK(pcclDevCommDestroy(pccl_comm, &pccl_dev_comm));
             PCCL_CHECK(pcclCommWindowDeregister(pccl_comm, pccl_window));
             PCCL_CHECK(pcclMemFree(pccl_raw_window_ptr));
@@ -532,6 +560,8 @@ public:
 
         // Free chunked mode staffs
         HGGC_CHECK(hggcFreeHost(const_cast<int*>(moe_recv_expert_counter)));
+        if (moe_recv_rdma_counter != nullptr)
+            HGGC_CHECK(hggcFreeHost(const_cast<int*>(moe_recv_rdma_counter)));
 
         destroyed = true;
         available = false;
@@ -579,6 +609,7 @@ public:
             EP_HOST_ASSERT(root_unique_id_str.size() == sizeof(pcclUniqueId));
             std::memcpy(&root_id, root_unique_id_str.c_str(), sizeof(pcclUniqueId));
             PCCL_CHECK(pcclCommInitRank(&pccl_comm, num_ranks, root_id, rank));
+            prepare_gin_barrier();
 
             pcclCommProperties props = PCCL_COMM_PROPERTIES_INITIALIZER;
             PCCL_CHECK(pcclCommQueryProperties(pccl_comm, &props));
@@ -611,7 +642,7 @@ public:
             rdma_buffer_ptr = pccl_mapped_window_ptr;
             HGGC_CHECK(hggcMemset(rdma_buffer_ptr, 0, num_rdma_bytes));
 
-            // Publish device-side handles for the AOT and JIT launchers.
+            // Publish device-side handles for the JIT launchers.
             legacy::legacy_backend_state().pccl_dev_comm = pccl_dev_comm;
             legacy::legacy_backend_state().pccl_window = pccl_window;
             HGGC_CHECK(hggcDeviceSynchronize());
@@ -627,6 +658,14 @@ public:
 
             // Allocate
             rdma_buffer_ptr = sailshmem::alloc(num_rdma_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+            if (low_latency_mode) {
+                try {
+                    sailshmem::prepare_low_latency(rdma_buffer_ptr, num_rdma_bytes, num_sailshmem_ranks);
+                } catch (...) {
+                    destroy();
+                    throw;
+                }
+            }
 
             // check if mnnvl case
             for (int i = 0; i < num_ranks; i++) {
@@ -1328,7 +1367,7 @@ public:
         }
 
         // Launch data dispatch
-        // NOTES: the buffer size checks are moved into the `.cu` file
+        // The host launcher checks the buffer sizes.
         internode::dispatch(recv_x.data_ptr(), recv_x_scales_ptr, recv_topk_idx_ptr, recv_topk_weights_ptr,
                             cached_mode ? nullptr : recv_src_meta->data_ptr(),
                             x.data_ptr(), x_scales_ptr, topk_idx_ptr, topk_weights_ptr,
@@ -1851,7 +1890,8 @@ public:
 
     void barrier() {
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
-        internode_ll::gin_world_barrier(at::cuda::getCurrentCUDAStream());
+        EP_HOST_ASSERT(is_available() && rdma_buffer_ptr != nullptr && gin_world_barrier);
+        gin_world_barrier(at::cuda::getCurrentCUDAStream(), {pccl_dev_comm, pccl_window});
 #else
         nvshmemx_barrier_all_on_stream(at::cuda::getCurrentCUDAStream());
 #endif

@@ -5,45 +5,12 @@
 
 #include <deep_ep/common/exception.cuh>
 
+#include "../../jit/launch_runtime.hpp"
 #include "api.cuh"
 #include "../../utils/lazy_driver.hpp"
 #include "../../utils/hgtx.hpp"
 
 namespace deep_ep::hggc_driver {
-
-namespace {
-
-__device__ __forceinline__ void st_release_sys_u32(int* ptr, int v) {
-    asm volatile("ppu.st.release.sys.global.u32 [%0], %1;"
-                 :: "l"(ptr), "r"(v) : "memory");
-}
-
-__device__ __forceinline__ int ld_acquire_sys_u32(const int* ptr) {
-    int v;
-    asm volatile("ppu.ld.acquire.sys.global.u32 %0, [%1];"
-                 : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-}
-
-// One thread per peer:
-//   1) release-store `value` to peer's local recv slot ("I'm done")
-//   2) acquire-poll our local recv slot until value >= target ("peer is done")
-__global__ __launch_bounds__(1024)
-void notify_and_wait_kernel(int* const* __restrict__ write_ptrs,
-                            int* const* __restrict__ wait_ptrs,
-                            const int num_peers,
-                            const int value) {
-    const int tid = threadIdx.x;
-    if (tid >= num_peers) return;
-
-    st_release_sys_u32(write_ptrs[tid], value);
-
-    while (ld_acquire_sys_u32(wait_ptrs[tid]) < value) {
-        __nanosleep(20);
-    }
-}
-
-}  // namespace
 
 static HGstreamBatchMemOpParams create_mem_op(
     void *ptr, const int& value,
@@ -97,6 +64,8 @@ void kernel_notify_and_wait(HGstream stream,
     if (num_peers == 0)
         return;
 
+    const auto runtime = jit::build_kernel("notify_and_wait", "deep_ep/impls/notify_and_wait.cuh",
+                                           "deep_ep::hggc_driver::notify_and_wait_kernel");
     int** d_write = static_cast<int**>(scratch_dev);
     int** d_wait  = d_write + num_peers;
     const size_t bytes = num_peers * sizeof(void*);
@@ -111,8 +80,7 @@ void kernel_notify_and_wait(HGstream stream,
         return fmt::format("[deepep]n:{} x:{} b:1 nt:{} smem:0",
                            num_peers, value, threads);
     });
-    notify_and_wait_kernel<<<1, threads, 0, stream>>>(d_write, d_wait, num_peers, value);
-    HGGC_RUNTIME_CHECK(hggcGetLastError());
+    jit::launch_simple(runtime->kernel, stream, 1, threads, 0, d_write, d_wait, num_peers, value);
 }
 
 }  // namespace deep_ep::hggc_driver

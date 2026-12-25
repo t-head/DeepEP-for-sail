@@ -1,7 +1,6 @@
 #pragma once
 
 // Pure device kernel: intranode barrier
-// No host code, no AOT launcher, no macro guards.
 
 #include <deep_ep/legacy/common/configs.cuh>
 #include <deep_ep/legacy/common/buffer.cuh>

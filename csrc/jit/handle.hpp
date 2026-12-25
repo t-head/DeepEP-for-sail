@@ -2,6 +2,7 @@
 
 #include <hggc.h>
 #include <hggc_runtime.h>
+#include <array>
 #include <filesystem>
 #include <thread>
 #include <variant>
@@ -92,8 +93,8 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
 
 template<typename... ActTypes>
 static auto launch_kernel(const KernelHandle& kernel, const LaunchConfigHandle& config, ActTypes&&... args) {
-    void *ptr_args[] = { &args... };
-    return hggcLaunchKernelExC(&config, kernel, ptr_args);
+    std::array<void*, sizeof...(args)> ptr_args{&args...};
+    return hggcLaunchKernelExC(&config, kernel, ptr_args.data());
 }
 
 #else
@@ -213,8 +214,8 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
 
 template<typename... ActTypes>
 static auto launch_kernel(const KernelHandle& kernel, const LaunchConfigHandle& config, ActTypes&&... args) {
-    void *ptr_args[] = { &args... };
-    return lazy_hgLaunchKernelEx(&config, kernel, ptr_args, nullptr);
+    std::array<void*, sizeof...(args)> ptr_args{&args...};
+    return lazy_hgLaunchKernelEx(&config, kernel, ptr_args.data(), nullptr);
 }
 
 #endif

@@ -112,13 +112,6 @@ void clean_low_latency_buffer(int64_t* clean_0, int num_clean_count_0,
                               int64_t* clean_1, int num_clean_count_1,
                               hggcStream_t stream);
 
-// GIN-only global barrier (drain/quiet all contexts + World-team cross-rank
-// sync), the peer of sailSHMEM's sailshmemx_barrier_all_on_stream. Only defined
-// for a GIN build.
-#ifdef DEEPEP_LEGACY_BACKEND_GIN
-void gin_world_barrier(hggcStream_t stream);
-#endif
-
 void dispatch_direct(void* packed_recv_x, void* packed_recv_x_scales,
                      int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
                      int* packed_recv_count, int* cumulative_local_expert_recv_stats,
