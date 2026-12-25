@@ -1,5 +1,6 @@
 import os
 import math
+import logging
 import torch
 import torch.distributed as dist
 from typing import Callable, Optional, Tuple, Union, List, Sequence
@@ -51,6 +52,12 @@ class EPHandle:
         token_metadata_at_forward: per-channel forwarded token metadata (hybrid mode only).
         channel_linked_list: per-channel per-scaleup-peer linked list (hybrid mode only).
         num_recv_tokens: the total number of received tokens.
+        num_recv_tokens_per_rank_list: immutable host counts for CE combine, or `None` when
+            dispatch did not build a collective plan. Available for pure scale-up dispatch with CPU
+            synchronization on every rank, including expanded dispatch; cached dispatch retains the original plan.
+        ce_peer_recv_offsets_list: immutable receive row offset at each peer for this rank's CE segment.
+        ce_recv_offsets: immutable host exclusive prefix sums of this rank's outgoing dispatch counts,
+            shape `[num_ranks + 1]`; defines compact CE receive segments and is reused by cached handles.
     """
 
     def __init__(self,
@@ -65,7 +72,10 @@ class EPHandle:
                  recv_src_metadata: torch.Tensor,
                  dst_buffer_slot_idx: torch.Tensor,
                  token_metadata_at_forward: Optional[torch.Tensor],
-                 channel_linked_list: Optional[torch.Tensor]):
+                 channel_linked_list: Optional[torch.Tensor],
+                 num_recv_tokens_per_rank_list: Optional[Sequence[int]] = None,
+                 ce_peer_recv_offsets_list: Optional[Sequence[int]] = None,
+                 ce_recv_offsets: Optional[Sequence[int]] = None):
         # NOTES: remember to copy the original users' input to prevent uncasual modifications on them
         assert topk_idx is not None
 
@@ -82,6 +92,11 @@ class EPHandle:
         self.dst_buffer_slot_idx = dst_buffer_slot_idx
         self.token_metadata_at_forward = token_metadata_at_forward
         self.channel_linked_list = channel_linked_list
+        self.num_recv_tokens_per_rank_list = (tuple(num_recv_tokens_per_rank_list)
+                                             if num_recv_tokens_per_rank_list is not None else None)
+        self.ce_peer_recv_offsets_list = (tuple(ce_peer_recv_offsets_list)
+                                          if ce_peer_recv_offsets_list is not None else None)
+        self.ce_recv_offsets = tuple(ce_recv_offsets) if ce_recv_offsets is not None else None
 
         # Inferred value, may not accurate without CPU sync
         self.num_recv_tokens = recv_src_metadata.shape[0]
@@ -140,6 +155,10 @@ class ElasticBuffer:
                  explicitly_destroy: bool = False):
         """
         Initialize the elastic communication buffer.
+
+        `EP_USE_COPY_ENGINE` is the only public CE switch and defaults to `0` (SM).
+        Set it to `1` on every rank before construction to allow eligible ordinary
+        combine calls to use CE. There is no per-call override.
 
         Arguments:
             group: the communication group.
@@ -217,6 +236,23 @@ class ElasticBuffer:
 
         # Physical rank indices
         self.num_rdma_ranks, self.num_nvlink_ranks = self.get_physical_domain_size()
+
+        # Agree once on the automatic CE switch, topology and capacity so every
+        # rank selects the same receive layout even with different environments.
+        # Borrow the runtime's unused initialization scratch. Only the CPU
+        # copy survives construction, and the view owns no device storage.
+        capabilities = self.runtime.get_init_scratch()
+        capabilities.copy_(torch.tensor([self.num_bytes,
+                                         self.num_scaleout_ranks == 1 and self.num_nvlink_ranks == self.num_ranks,
+                                         os.environ.get('EP_USE_COPY_ENGINE', '0') == '1'],
+                                        dtype=torch.int64, device='cpu'))
+        dist.all_reduce(capabilities, op=dist.ReduceOp.MIN, group=self.group)
+        capacity, supported, enabled = capabilities.cpu().tolist()
+        self._copy_engine_auto_enabled = bool(enabled)
+        self._copy_engine_auto_supported = bool(supported)
+        self._copy_engine_auto_buffer_bytes = capacity
+        self._copy_engine_capacity_warned = False
+        self._copy_engine_expanded_warned = False
 
         # Call a barrier to ensure initialization visibility for all peers
         torch.cuda.synchronize()
@@ -763,6 +799,9 @@ class ElasticBuffer:
          recv_topk_idx, recv_topk_weights,
          cloned_topk_idx,
          num_recv_tokens_per_expert_list,
+         num_recv_tokens_per_rank_list,
+         ce_peer_recv_offsets_list,
+         ce_recv_offsets,
          psum_num_recv_tokens_per_scaleup_rank,
          psum_num_recv_tokens_per_expert,
          recv_src_metadata,
@@ -798,7 +837,10 @@ class ElasticBuffer:
                               recv_src_metadata,
                               dst_buffer_slot_idx,
                               token_metadata_at_forward,
-                              channel_linked_list)
+                              channel_linked_list,
+                              num_recv_tokens_per_rank_list,
+                              ce_peer_recv_offsets_list,
+                              ce_recv_offsets)
 
         # Repack SF
         recv_x = (recv_x, recv_sf) if recv_sf is not None else recv_x
@@ -816,6 +858,54 @@ class ElasticBuffer:
             assert len(bias) == 2
             bias_0, bias_1 = bias
         return bias_0, bias_1
+
+    def _resolve_combine_copy_engine(self, x: torch.Tensor, handle: EPHandle,
+                                     topk_weights: Optional[torch.Tensor] = None) -> bool:
+        if not self._copy_engine_auto_enabled:
+            return False
+        if handle.do_expand:
+            if not self._copy_engine_expanded_warned:
+                self._copy_engine_expanded_warned = True
+                if self.rank_idx == 0:
+                    # Keep fallback safe even when Python warnings are treated as errors.
+                    logging.getLogger(__name__).warning(
+                        'EP_USE_COPY_ENGINE=1 requested CE, but expanded/reduced combine '
+                        'does not support CE. Using SM on all ranks.')
+            return False
+
+        # Dispatch preserves a plan only if every rank requested CPU counts.
+        # Counts and slot metadata remain immutable for the handle's lifetime;
+        # their contents are validated by the runtime, not used for local fallback.
+        if (not self._copy_engine_auto_supported or handle.num_recv_tokens_per_rank_list is None or
+                handle.ce_peer_recv_offsets_list is None or handle.ce_recv_offsets is None):
+            return False
+        hidden, num_topk = x.shape[1], handle.topk_idx.shape[1]
+        max_tokens = handle.num_max_tokens_per_rank
+        # Match the shared --num-tokens workload size used by test_ep.py;
+        # rank-local input/receive counts may differ and must not select the transport.
+        if hidden <= 0 or hidden % 256 or not 0 < num_topk <= 32 or max_tokens < 1024:
+            return False
+        if self.num_ranks * max_tokens > 0x7fffffff:
+            return False
+        # Capture/replay schedules, hidden/top-k/token bounds and optional weights
+        # must match across this collective; actual token counts may differ.
+        if torch.cuda.is_current_stream_capturing() or self.runtime.is_comm_stream_capturing():
+            return False
+        weight_bytes = num_topk * 4 if topk_weights is not None else 0
+        required_bytes = min(self.num_ranks, num_topk) * max_tokens * (hidden * 2 + weight_bytes)
+        if required_bytes > self._copy_engine_auto_buffer_bytes:
+            # Use the agreed minimum, never a local capacity-based fallback.
+            # Report once on the process group's rank 0 to avoid per-token spam.
+            if not self._copy_engine_capacity_warned:
+                self._copy_engine_capacity_warned = True
+                if self.rank_idx == 0:
+                    # A warning filter must not turn fallback into a rank-local exception.
+                    logging.getLogger(__name__).warning(
+                        f'EP_USE_COPY_ENGINE=1 requested CE, but combine requires {required_bytes} buffer bytes; '
+                        f'the minimum allocated across ranks is {self._copy_engine_auto_buffer_bytes} bytes. '
+                        'Falling back to SM on all ranks.')
+            return False
+        return True
 
     def combine(self,
                 x: torch.Tensor,
@@ -848,12 +938,36 @@ class ElasticBuffer:
             allocate_on_comm_stream: control whether all the allocated tensors' ownership to be on the
                 communication stream.
 
+        Transport selection:
+            `EP_USE_COPY_ENGINE` is the only public CE switch and defaults to `0` (SM).
+            Set it to `1` on every rank before buffer construction to allow experimental
+            eager CE for ordinary BF16 combine, with optional FP32 top-k weights.
+            Expanded/reduced combine always uses SM. When CE is enabled, group rank 0
+            warns once per buffer on the first expanded/reduced call, independently of
+            the capacity warning below. There is no per-call override.
+            CE requires one physical LSA domain, a host plan from an initial
+            `dispatch(do_cpu_sync=True)` on every rank (cached handles can reuse it),
+            hidden divisible by 256, top-k in [1, 32], and a shared token bound of at least 1024.
+            The bound is `handle.num_max_tokens_per_rank`, not the actual token count;
+            enabling CE does not guarantee better performance for small decode workloads.
+            `num_ranks * num_max_tokens_per_rank` must fit in int32, and neither stream may be capturing.
+            Receive capacity must be at least
+            `min(num_ranks, num_topk) * num_max_tokens_per_rank * (hidden * 2 + weight_bytes)`,
+            where `weight_bytes` is `num_topk * 4` when weights are supplied, otherwise zero.
+            If the shared minimum capacity is insufficient, all ranks use SM and group rank 0
+            emits one warning per buffer; SM's own capacity checks still apply.
+            Other unsupported CE configurations use SM. Invalid tensors or routing metadata still raise errors.
+            All ranks must use the same layout, hidden/top-k/token bounds, optional-weight presence
+            and capture/replay schedule; actual token counts may differ across ranks.
+
         Returns:
             combined_x: the reduced token tensor, with shape `[num_combined_tokens, hidden]` and type `torch.bfloat16`.
             combined_topk_weights: the reduced top-k weights, with shape `[num_combined_tokens, num_topk]` and type `torch.float`.
             event: the event after executing the kernel (valid only if `async_with_compute_stream` is set).
         """
         check_torch_deterministic()
+
+        use_copy_engine = self._resolve_combine_copy_engine(x, handle, topk_weights)
 
         # Automatic decide SM and QP count
         num_sms = handle.num_sms if num_sms == 0 else num_sms
@@ -876,5 +990,10 @@ class ElasticBuffer:
                                  previous_event_before_epilogue,
                                  async_with_compute_stream,
                                  allocate_on_comm_stream,
-                                 handle.do_expand)
+                                 handle.do_expand,
+                                 use_copy_engine,
+                                 handle.num_recv_tokens_per_rank_list if use_copy_engine else None,
+                                 handle.dst_buffer_slot_idx if use_copy_engine else None,
+                                 handle.ce_peer_recv_offsets_list if use_copy_engine else None,
+                                 handle.ce_recv_offsets if use_copy_engine else None)
         return combined_x, combined_topk_weights, EventOverlap(event)

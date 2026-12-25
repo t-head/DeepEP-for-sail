@@ -10,6 +10,7 @@
 
 #include "../kernels/backend/api.cuh"
 #include "../kernels/elastic/api.hpp"
+#include "../kernels/elastic/copy_engine.hpp"
 #include "../utils/event.hpp"
 #include "utils.hpp"
 
@@ -51,6 +52,10 @@ class ElasticBuffer {
 
     // PCCL context
     std::shared_ptr<pccl::PCCLSymmetricMemoryContext> pccl_context;
+
+    // Auxiliary CE streams belong to this buffer and are initialized only for
+    // an explicitly selected combine with nonempty remote traffic.
+    mutable std::unique_ptr<CopyEngineCombineState> copy_engine_combine_state;
 
     // Some EP hybrid mode settings
     static constexpr int kNumMaxChannelsPerSM = 8;
@@ -147,8 +152,15 @@ public:
     void destroy() {
         EP_HOST_ASSERT(not destroyed);
 
+        // Also cover a failed combine that could not enqueue every comm-stream
+        // completion wait. Its remote DMA must finish before the window is freed.
+        if (copy_engine_combine_state)
+            copy_engine_combine_state->synchronize();
+
         // Finish all works on all GPUs
         barrier(true, true);
+
+        copy_engine_combine_state.reset();
 
         // Deallocate host workspaces
         HGGC_RUNTIME_CHECK(hggcFreeHost(host_workspace));
@@ -168,6 +180,19 @@ public:
 
     torch::Stream get_comm_stream() const {
         return comm_stream;
+    }
+
+    // Only used during initialization, before any AGRS session can start.
+    torch::Tensor get_init_scratch() const {
+        EP_HOST_ASSERT(not destroyed and not agrs_in_session);
+        return torch::from_blob(agrs_signal_scratch, {3},
+                               torch::TensorOptions().dtype(torch::kInt64).device(torch::kCUDA));
+    }
+
+    bool is_comm_stream_capturing() const {
+        hggcStreamCaptureStatus status;
+        HGGC_RUNTIME_CHECK(hggcStreamIsCapturing(comm_stream, &status));
+        return status != hggcStreamCaptureStatusNone;
     }
 
     std::tuple<int, int> get_physical_domain_size() const {
@@ -648,7 +673,8 @@ public:
     std::tuple<torch::Tensor, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>,
-               std::vector<int>,
+               std::vector<int>, std::optional<std::vector<int>>,
+               std::optional<std::vector<int>>, std::optional<std::vector<int>>,
                torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
                std::optional<EventHandle>>
@@ -927,6 +953,14 @@ public:
             num_experts);
         std::fill_n(host_workspace_layout.get_scaleup_rank_count_ptr<false>(), pccl_context->num_scaleup_ranks, 0);
         std::fill_n(host_workspace_layout.get_scaleup_expert_count_ptr<false>(), num_local_experts, 0);
+        // Notify publishes the local inclusive prefixes in the otherwise
+        // unused send half of the mapped host counters. Zero means pending.
+        const bool retain_ce_offsets = not cached_mode and do_cpu_sync and
+            pccl_context->num_scaleout_ranks == 1 and pccl_context->is_scaleup_nvlink and
+            static_cast<int64_t>(pccl_context->num_ranks) * num_max_tokens_per_rank <= 0x7fffffff;
+        auto* host_offsets = host_workspace_layout.get_scaleup_rank_count_ptr<true>();
+        if (retain_ce_offsets)
+            std::fill_n(host_offsets, pccl_context->num_ranks, 0);
         std::atomic_thread_fence(std::memory_order_seq_cst);
 
         // Do dispatch into the buffers (with SM limitation)
@@ -938,6 +972,7 @@ public:
                         psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
                         psum_num_recv_tokens_per_expert.data_ptr<int>(),
                         dst_buffer_slot_idx.data_ptr<int>(),
+                        retain_ce_offsets,
                         token_metadata_at_forward_ptr,
                         num_tokens, num_max_tokens_per_rank,
                         hidden, x.element_size(),
@@ -959,6 +994,9 @@ public:
         int num_recv_tokens = 0, num_expanded_tokens = 0;
         int counter_scaleup_rank_idx = 0, counter_local_expert_idx = 0;
         std::vector<int> num_recv_tokens_per_expert_list;
+        std::optional<std::vector<int>> num_recv_tokens_per_rank_list;
+        std::optional<std::vector<int>> ce_peer_recv_offsets_list;
+        std::optional<std::vector<int>> ce_recv_offsets;
 
         // Assign these values according to modes
         if (cached_mode) {
@@ -971,15 +1009,41 @@ public:
             num_recv_tokens_per_expert_list = cached_num_recv_tokens_per_expert_list.value();
         } else if (do_cpu_sync) {
             // Non-cached mode with sync
+            // Retain the counts already read by this path. The host workspace is
+            // reused by subsequent dispatches, so a CE plan must own its data.
+            if (retain_ce_offsets) {
+                ce_recv_offsets.emplace(pccl_context->num_ranks + 1, 0);
+                num_recv_tokens_per_rank_list.emplace();
+                num_recv_tokens_per_rank_list->reserve(pccl_context->num_ranks);
+                ce_peer_recv_offsets_list.emplace();
+                ce_peer_recv_offsets_list->reserve(pccl_context->num_ranks);
+            }
+            bool all_ranks_have_host_plan = true;
             const auto start_cpu_time = std::chrono::high_resolution_clock::now();
             while (true) {
                 bool ready = true;
 
                 // Read number of received tokens from each scaleup rank
                 while (counter_scaleup_rank_idx < pccl_context->num_scaleup_ranks and ready) {
-                    const auto count = math::encode_decode_positive(
-                        host_workspace_layout.get_scaleup_rank_count_ptr<false>()[counter_scaleup_rank_idx]);
+                    const auto raw_count =
+                        host_workspace_layout.get_scaleup_rank_count_ptr<false>()[counter_scaleup_rank_idx];
+                    // Decode only the signed low 32 bits. In pure scale-up,
+                    // bit 32 advertises host-plan availability; high 31 bits carry
+                    // this producer's receive-row offset in that sender's buffer.
+                    const auto count = math::encode_decode_positive(static_cast<int64_t>(static_cast<int>(raw_count)));
                     if ((ready = math::is_decoded_positive_ready(count))) {
+                        if (retain_ce_offsets) {
+                            // Poll each store independently, including zero-count peers.
+                            const auto end = math::encode_decode_positive(
+                                static_cast<int64_t>(static_cast<volatile int64_t*>(host_offsets)[counter_scaleup_rank_idx]));
+                            ready = math::is_decoded_positive_ready(end);
+                            if (not ready)
+                                break;
+                            (*ce_recv_offsets)[counter_scaleup_rank_idx + 1] = end;
+                            num_recv_tokens_per_rank_list->push_back(count);
+                            ce_peer_recv_offsets_list->push_back(static_cast<uint64_t>(raw_count) >> 33);
+                            all_ranks_have_host_plan &= (raw_count & (1ll << 32)) != 0;
+                        }
                         num_recv_tokens += count;
                         ++ counter_scaleup_rank_idx;
                     }
@@ -1016,6 +1080,13 @@ public:
                 const auto now = std::chrono::high_resolution_clock::now();
                 if (std::chrono::duration_cast<std::chrono::seconds>(now - start_cpu_time).count() > num_cpu_timeout_secs)
                     throw EPExceptionWithLineInfo("Dispatch CPU wait", get_buffer_info());
+            }
+            // A rank without CPU synchronization has no plan. Make synchronized
+            // peers agree using the flags already received with their counts.
+            if (not all_ranks_have_host_plan) {
+                num_recv_tokens_per_rank_list.reset();
+                ce_peer_recv_offsets_list.reset();
+                ce_recv_offsets.reset();
             }
         } else {
             // Non-cached mode without CPU sync, allocate with the worst case
@@ -1116,6 +1187,9 @@ public:
                 recv_topk_idx, recv_topk_weights,
                 copied_topk_idx,
                 num_recv_tokens_per_expert_list,
+                num_recv_tokens_per_rank_list,
+                ce_peer_recv_offsets_list,
+                ce_recv_offsets,
                 psum_num_recv_tokens_per_scaleup_rank,
                 psum_num_recv_tokens_per_expert,
                 recv_src_metadata,
@@ -1142,7 +1216,16 @@ public:
             const std::optional<EventHandle>& previous_event_before_epilogue,
             const bool& async_with_compute_stream,
             const bool& allocate_on_comm_stream,
-            const bool& use_expanded_layout) const {
+            const bool& use_expanded_layout,
+            const bool& request_copy_engine,
+            const std::optional<std::vector<int>>& num_recv_tokens_per_rank_list,
+            const std::optional<torch::Tensor>& dst_buffer_slot_idx,
+            const std::optional<std::vector<int>>& ce_peer_recv_offsets_list,
+            const std::optional<std::vector<int>>& ce_recv_offsets) const {
+        // Keep direct runtime calls consistent with the Python API: expanded
+        // combine uses SM for validation, transport and the reduction layout.
+        const bool use_copy_engine = request_copy_engine and not use_expanded_layout;
+
         // Check SM count
         EP_HOST_ASSERT(num_sms > 0);
 
@@ -1193,15 +1276,71 @@ public:
             }
         }
 
+        // All ranks must select the same layout and transport. Never make a
+        // per-rank fallback decision: the transports use different receive layouts.
+        int* ce_slot_indices = nullptr;
+        const int* ce_recv_offsets_ptr = nullptr;
+        if (use_copy_engine) {
+            EP_HOST_ASSERT_MSG(pccl_context->num_scaleout_ranks == 1 and pccl_context->is_scaleup_nvlink and
+                               pccl_context->num_nvl_ranks == pccl_context->num_ranks,
+                               "CE combine requires every rank to belong to the same LSA domain");
+            EP_HOST_ASSERT_MSG(hidden > 0 and hidden % 256 == 0, "CE combine requires hidden divisible by 256");
+            EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_topk > 0 and num_topk <= 32);
+            EP_HOST_ASSERT_MSG(static_cast<int64_t>(pccl_context->num_ranks) * num_max_tokens_per_rank <= 0x7fffffff,
+                               "CE compact indices must fit in int32");
+            EP_HOST_ASSERT_MSG(num_recv_tokens_per_rank_list.has_value(),
+                               "CE combine requires a handle created by dispatch with do_cpu_sync=True");
+            const auto& counts = num_recv_tokens_per_rank_list.value();
+            EP_HOST_ASSERT(counts.size() == static_cast<size_t>(pccl_context->num_ranks));
+            EP_HOST_ASSERT_MSG(ce_peer_recv_offsets_list.has_value() and ce_recv_offsets.has_value(),
+                               "CE combine requires compact receive offsets from the dispatch handle");
+            const auto& peer_offsets = ce_peer_recv_offsets_list.value();
+            EP_HOST_ASSERT(peer_offsets.size() == counts.size());
+            const int64_t ce_max_rows = static_cast<int64_t>(std::min(pccl_context->num_ranks, num_topk)) *
+                                        num_max_tokens_per_rank;
+            for (size_t i = 0; i < counts.size(); ++i)
+                EP_HOST_ASSERT(peer_offsets[i] >= 0 and static_cast<int64_t>(peer_offsets[i]) + counts[i] <= ce_max_rows);
+            EP_HOST_ASSERT(ce_recv_offsets->size() == counts.size() + 1 and ce_recv_offsets->front() == 0);
+            EP_HOST_ASSERT(ce_recv_offsets->back() <= ce_max_rows);
+            for (size_t i = 0; i < counts.size(); ++i) {
+                const auto rows = static_cast<int64_t>((*ce_recv_offsets)[i + 1]) - (*ce_recv_offsets)[i];
+                EP_HOST_ASSERT(rows >= 0 and rows <= num_max_tokens_per_rank);
+            }
+            ce_recv_offsets_ptr = ce_recv_offsets->data();
+            int64_t total_rows = 0;
+            for (const auto count: counts) {
+                EP_HOST_ASSERT(count >= 0 and count <= num_max_tokens_per_rank);
+                total_rows += count;
+            }
+            EP_HOST_ASSERT_MSG(total_rows == num_reduced_tokens, "CE plan does not match the combine metadata rows");
+            EP_HOST_ASSERT(dst_buffer_slot_idx.has_value());
+            const auto& slots = dst_buffer_slot_idx.value();
+            EP_HOST_ASSERT(slots.dim() == 2 and slots.size(0) == num_combined_tokens and slots.size(1) == num_topk);
+            EP_HOST_ASSERT(slots.is_cuda() and slots.device() == x.device() and slots.is_contiguous());
+            EP_HOST_ASSERT(slots.scalar_type() == torch::kInt);
+            ce_slot_indices = slots.data_ptr<int>();
+            EP_HOST_ASSERT(num_combined_tokens == 0 or ce_slot_indices != nullptr);
+            const int64_t ce_num_bytes = ce_max_rows * (hidden * sizeof(ppu_bfloat16) +
+                                        (topk_weights.has_value() ? num_topk * sizeof(float) : 0));
+            EP_HOST_ASSERT_MSG(ce_num_bytes <= num_buffer_bytes,
+                               "CE receive buffer requires " << ce_num_bytes << " bytes, allocated " << num_buffer_bytes);
+            hggcStreamCaptureStatus compute_capture, comm_capture;
+            HGGC_RUNTIME_CHECK(hggcStreamIsCapturing(at::cuda::getCurrentCUDAStream(), &compute_capture));
+            HGGC_RUNTIME_CHECK(hggcStreamIsCapturing(comm_stream, &comm_capture));
+            EP_HOST_ASSERT_MSG(compute_capture == hggcStreamCaptureStatusNone and comm_capture == hggcStreamCaptureStatusNone,
+                               "CE combine currently supports eager execution only");
+        }
+
         // Stream control
         // All new tensor allocations should happen after this
         const auto compute_stream = stream_control_prologue(previous_event, allocate_on_comm_stream, async_with_compute_stream);
 
         // Check buffer size
-        EP_HOST_ASSERT(get_combine_buffer_size(num_max_tokens_per_rank, hidden, num_topk,
-                                               pccl_context->num_scaleout_ranks, pccl_context->num_scaleup_ranks,
-                                               pccl_context->is_scaleup_nvlink, allow_multiple_reduction,
-                                               not use_expanded_layout and topk_weights.has_value()) <= num_buffer_bytes);
+        if (not use_copy_engine)
+            EP_HOST_ASSERT(get_combine_buffer_size(num_max_tokens_per_rank, hidden, num_topk,
+                                                   pccl_context->num_scaleout_ranks, pccl_context->num_scaleup_ranks,
+                                                   pccl_context->is_scaleup_nvlink, allow_multiple_reduction,
+                                                   not use_expanded_layout and topk_weights.has_value()) <= num_buffer_bytes);
 
         // Optional configs and metadata for hybrid combine
         int num_channels = 1;
@@ -1230,25 +1369,46 @@ public:
 
         // Push data into remote buffers
         // NOTES: we don't use `num_hidden_bytes` due to enable later quantization possibility
-        const auto reduce_buffer = launch_combine(
-            x.data_ptr(),
-            topk_weights.has_value() ? topk_weights->data_ptr() : nullptr,
-            src_metadata.data_ptr<int>(),
-            psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
-            token_metadata_at_forward_ptr,
-            channel_linked_list_ptr,
-            pccl_context->dev_comm, pccl_context->window,
-            buffer, workspace,
-            num_reduced_tokens, num_max_tokens_per_rank,
-            hidden, num_experts, num_topk,
-            num_qps, num_gpu_timeout_cycles,
-            pccl_context->num_scaleout_ranks, pccl_context->num_scaleup_ranks,
-            pccl_context->scaleout_rank_idx, pccl_context->scaleup_rank_idx,
-            pccl_context->is_scaleup_nvlink,
-            num_sms, jit::device_runtime->get_num_smem_bytes(),
-            num_channels,
-            use_expanded_layout, allow_multiple_reduction,
-            comm_stream);
+        void* reduce_buffer = buffer;
+        if (use_copy_engine) {
+            // Reuse only after every rank has finished its previous reduction.
+            // Use the launcher directly so previous_event semantics are kept.
+            const auto ce_barrier = [&]() {
+                launch_barrier(pccl_context->dev_comm, pccl_context->window, workspace,
+                               pccl_context->scaleout_rank_idx, pccl_context->scaleup_rank_idx,
+                               pccl_context->num_scaleout_ranks, pccl_context->num_scaleup_ranks,
+                               num_gpu_timeout_cycles, pccl_context->is_scaleup_nvlink, comm_stream);
+            };
+            ce_barrier();
+            launch_copy_engine_combine(x.data_ptr(), buffer, *pccl_context,
+                                       num_recv_tokens_per_rank_list.value(), ce_peer_recv_offsets_list.value(),
+                                       hidden, num_max_tokens_per_rank,
+                                       comm_stream, copy_engine_combine_state,
+                                       topk_weights.has_value() ? topk_weights->data_ptr<float>() : nullptr, num_topk);
+            // The copy must finish before the release/acquire peer barrier.
+            // This also covers ranks with no payload to send.
+            ce_barrier();
+        } else {
+            reduce_buffer = launch_combine(
+                x.data_ptr(),
+                topk_weights.has_value() ? topk_weights->data_ptr() : nullptr,
+                src_metadata.data_ptr<int>(),
+                psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
+                token_metadata_at_forward_ptr,
+                channel_linked_list_ptr,
+                pccl_context->dev_comm, pccl_context->window,
+                buffer, workspace,
+                num_reduced_tokens, num_max_tokens_per_rank,
+                hidden, num_experts, num_topk,
+                num_qps, num_gpu_timeout_cycles,
+                pccl_context->num_scaleout_ranks, pccl_context->num_scaleup_ranks,
+                pccl_context->scaleout_rank_idx, pccl_context->scaleup_rank_idx,
+                pccl_context->is_scaleup_nvlink,
+                num_sms, jit::device_runtime->get_num_smem_bytes(),
+                num_channels,
+                use_expanded_layout, allow_multiple_reduction,
+                comm_stream);
+        }
 
         // Allocate output tensors
         auto combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
@@ -1274,7 +1434,7 @@ public:
                                        jit::device_runtime->get_num_sms(),
                                        jit::device_runtime->get_num_smem_bytes(),
                                        use_expanded_layout, allow_multiple_reduction,
-                                       comm_stream);
+                                       comm_stream, use_copy_engine, ce_slot_indices, ce_recv_offsets_ptr);
 
         // Stream control
         const auto event = stream_control_epilogue(
@@ -1283,6 +1443,7 @@ public:
              combined_topk_idx,
              combined_x, combined_topk_weights,
              psum_num_recv_tokens_per_scaleup_rank,
+             dst_buffer_slot_idx,
              token_metadata_at_forward,
              channel_linked_list},
             compute_stream,
@@ -1296,6 +1457,8 @@ static void register_apis(pybind11::module_& m) {
         .def(pybind11::init<int, int, int64_t, int64_t, bool, bool, bool, bool, int, int, int, int, bool>())
         .def("destroy", &ElasticBuffer::destroy)
         .def("get_comm_stream", &ElasticBuffer::get_comm_stream)
+        .def("get_init_scratch", &ElasticBuffer::get_init_scratch)
+        .def("is_comm_stream_capturing", &ElasticBuffer::is_comm_stream_capturing)
         .def("get_physical_domain_size", &ElasticBuffer::get_physical_domain_size)
         .def("get_logical_domain_size", &ElasticBuffer::get_logical_domain_size)
         .def("barrier", &ElasticBuffer::barrier)

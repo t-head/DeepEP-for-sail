@@ -9,7 +9,14 @@
 
 namespace deep_ep::elastic {
 
-template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kHasTopkWeights,
+// The JIT launch copies exactly this many bytes out of the handle's host
+// prefix table. The SM specialization only needs a dummy argument.
+template <int kSize>
+struct CombineOffsets {
+    int rows[kSize];
+};
+
+template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kHasTopkWeights, bool kUseCompactLayout,
           int kNumSMs, int kNumWarps,
           // TODO: merge these two variables into one (ensure the whole file does not contain "scaleup")
           int kNumScaleoutRanks, int kNumScaleupRanks,
@@ -28,10 +35,23 @@ combine_reduce_epilogue_impl(ppu_bfloat16* combined_x,
                              void* recv_buffer,
                              void* bias_0, void* bias_1,
                              const int num_combined_tokens,
-                             const int scaleout_rank_idx, const int scaleup_rank_idx) {
+                             const int scaleout_rank_idx, const int scaleup_rank_idx,
+                             const int* dst_buffer_slot_idx,
+                             const CombineOffsets<kUseCompactLayout ? kNumScaleupRanks + 1 : 1> ce_recv_offsets) {
     constexpr int kNumExpertsPerScaleout = kNumExperts / kNumScaleoutRanks;
     constexpr int kNumExpertsPerRank = kNumExperts / (kNumScaleupRanks * kNumScaleoutRanks);
     EP_STATIC_ASSERT(kNumExperts % (kNumScaleupRanks * kNumScaleoutRanks) == 0, "Invalid number of experts or ranks");
+    EP_STATIC_ASSERT(not kUseCompactLayout or (kNumScaleoutRanks == 1 and not kUseExpandedLayout),
+                     "Compact CE returns require non-expanded inputs within one scale-up domain");
+    EP_STATIC_ASSERT(not kUseCompactLayout or kNumHiddenBytes % ptx::kNumBulkAlignBytes == 0,
+                     "Compact rows must have no token padding");
+    EP_STATIC_ASSERT(not kUseCompactLayout or static_cast<int64_t>(kNumScaleupRanks) * kNumMaxTokensPerRank <= 0x7fffffff,
+                     "Compact return indices must fit in int32");
+    constexpr int kNumCompactRankSlots = kNumRanks < kNumTopk ? kNumRanks : kNumTopk;
+    constexpr int64_t kMaxCompactRows = static_cast<int64_t>(kNumCompactRankSlots) * kNumMaxTokensPerRank;
+    if constexpr (kUseCompactLayout) {
+        EP_DEVICE_ASSERT(num_combined_tokens == 0 or dst_buffer_slot_idx != nullptr);
+    }
 
     // Utils
     const auto sm_idx = static_cast<int>(blockIdx.x);
@@ -41,9 +61,9 @@ combine_reduce_epilogue_impl(ppu_bfloat16* combined_x,
     // Load buffers from scale-out or scale-up ranks
     extern __shared__ __align__(ptx::kNumVectorAlignBytes) int8_t smem[];
     const auto comm_token_layout = layout::TokenLayout::for_combine(
-        kNumHiddenBytes, kNumTopk, not kUseExpandedLayout and kHasTopkWeights);
+        kNumHiddenBytes, kNumTopk, not kUseCompactLayout and not kUseExpandedLayout and kHasTopkWeights);
     const auto comm_buffer = layout::BufferLayout<false>(
-        comm_token_layout, kNumTokensInLayout, kNumMaxTokensPerRank, recv_buffer);
+        comm_token_layout, kUseCompactLayout ? kNumCompactRankSlots : kNumTokensInLayout, kNumMaxTokensPerRank, recv_buffer);
 
     // Store buffers
     const auto output_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
@@ -83,11 +103,33 @@ combine_reduce_epilogue_impl(ppu_bfloat16* combined_x,
         auto reduce_valid_mask = should_deduplicate ?
             ptx::gather(ptx::deduplicate(deduplicate_key, lane_idx) and stored_dst_rank_idx >= 0) :
             ptx::gather(stored_dst_rank_idx >= 0);
+        int stored_compact_slot = -1;
+        if constexpr (kUseCompactLayout) {
+            // Dispatch records a slot only at the highest top-k lane for each rank.
+            // Keep the original representative mask and its ascending-lane reduction order.
+            if ((reduce_valid_mask & (1u << lane_idx)) != 0) {
+                const auto encoded_slot = __ldg(dst_buffer_slot_idx + static_cast<int64_t>(token_idx) * kNumTopk + lane_idx);
+                const auto compact_slot = encoded_slot - scaleup_rank_idx * kNumMaxTokensPerRank;
+                EP_DEVICE_ASSERT(stored_dst_rank_idx < kNumRanks);
+                EP_DEVICE_ASSERT(compact_slot >= 0 and compact_slot < kNumMaxTokensPerRank);
+                const auto peer_begin = ce_recv_offsets.rows[stored_dst_rank_idx];
+                const auto peer_end = ce_recv_offsets.rows[stored_dst_rank_idx + 1];
+                EP_DEVICE_ASSERT(peer_begin >= 0 and peer_end >= peer_begin and peer_end <= kMaxCompactRows);
+                EP_DEVICE_ASSERT(compact_slot < peer_end - peer_begin);
+                stored_compact_slot = peer_begin + compact_slot;
+            }
+            __syncwarp();
+        }
+        // Preserve the original template length and arithmetic branches even though
+        // compact receive storage has variable-length segments in rank order.
         int topk_slot_idx[kNumTokensInLayout];
         compute_topk_slots(
             topk_slot_idx, reduce_valid_mask,
             [=](const int& idx) {
-                return kUseRankLayout ? ptx::exchange(stored_dst_rank_idx, idx) : idx;
+                if constexpr (kUseCompactLayout)
+                    return ptx::exchange(stored_compact_slot, idx >= 0 ? idx : 0);
+                else
+                    return kUseRankLayout ? ptx::exchange(stored_dst_rank_idx, idx) : idx;
             }
         );
 
@@ -96,8 +138,15 @@ combine_reduce_epilogue_impl(ppu_bfloat16* combined_x,
         constexpr int kHiddenVec = kHidden * sizeof(ppu_bfloat16) / sizeof(combine_vec_t);
         constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
         const auto get_src_base = [=](const int& slot_idx) {
-            return static_cast<combine_vec_t*>(
-                comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
+            if constexpr (kUseCompactLayout) {
+                // Reduction helpers may request a pointer for an invalid slot before
+                // predicating the load; use a safe address without reading metadata.
+                return static_cast<combine_vec_t*>(
+                    comm_buffer.get_token_buffer(slot_idx >= 0 ? slot_idx : 0, true).get_base_ptr());
+            } else {
+                return static_cast<combine_vec_t*>(
+                    comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
+            }
         };
 
         constexpr bool kCanBulkReduce =
@@ -145,12 +194,23 @@ combine_reduce_epilogue_impl(ppu_bfloat16* combined_x,
         // Write top-k weights
         if (combined_topk_weights != nullptr) {
             const auto master_lane_idx = ptx::get_master_lane_idx(ptx::match(stored_dst_rank_idx));
+            int weight_slot = -1;
+            if constexpr (kUseCompactLayout)
+                weight_slot = ptx::exchange(stored_compact_slot, master_lane_idx);
             if (lane_idx < kNumTopk) {
                 float value = 0;
                 if (stored_dst_rank_idx >= 0) {
-                    const auto dst_ptr = comm_buffer
-                        .get_rank_buffer(kUseRankLayout ? stored_dst_rank_idx : master_lane_idx)
-                        .get_token_buffer(token_idx).get_topk_weights_ptr() + lane_idx;
+                    const float* dst_ptr;
+                    if constexpr (kUseCompactLayout) {
+                        const auto* weights = reinterpret_cast<const float*>(
+                            static_cast<const uint8_t*>(recv_buffer) +
+                            kMaxCompactRows * kNumHiddenBytes);
+                        dst_ptr = weights + static_cast<int64_t>(weight_slot) * kNumTopk + lane_idx;
+                    } else {
+                        dst_ptr = comm_buffer
+                            .get_rank_buffer(kUseRankLayout ? stored_dst_rank_idx : master_lane_idx)
+                            .get_token_buffer(token_idx).get_topk_weights_ptr() + lane_idx;
+                    }
                     value = *dst_ptr;
                 }
                 combined_topk_weights[token_idx * kNumTopk + lane_idx] = value;

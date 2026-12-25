@@ -444,6 +444,69 @@ For non-expanded training, dispatch-backward communication uses `elastic_buffer.
 
 For either version, run independent computation before `event.current_stream_wait()` to overlap it with communication, but wait before reading outputs. The flag names differ between V1 and V2. When using V2 `previous_event`, pass an `EventHandle` and set `allocate_on_comm_stream=True`.
 
+### Copy Engine combine on a single ICN domain
+
+Set `EP_USE_COPY_ENGINE=1` on all ranks before constructing `ElasticBuffer` to
+enable Copy Engine (CE) transfers for ordinary BF16 combine, with or without
+FP32 top-k weights. The default is `0` (SM). Dispatch still uses SM. The
+combine epilogue reduces the received rows on SM in the original arithmetic
+order. Expanded/reduced combine stays on SM and logs a warning once per
+buffer on group rank 0 when CE is enabled.
+
+CE requires a single physical ICN domain, hidden size divisible by 256, top-k
+in [1, 32], and `handle.num_max_tokens_per_rank >= 1024`. The product of
+group size and this token bound must fit in int32. Use the same layout, bound,
+hidden size, top-k, weight presence and capture schedule on every rank.
+Actual token counts can differ. The initial dispatch must use
+`do_cpu_sync=True` on every rank. Cached dispatch reuses the original plan.
+Missing host counts, stream capture, incompatible topology or insufficient
+capacity select SM. Invalid tensor inputs still raise errors.
+
+The buffer agrees on the switch and minimum capacity at construction using
+existing scratch. Dispatch includes each producer's return offset in its rank
+count notification. The handle retains the destination offsets and local
+prefix sums on the host. The reduction receives its prefix table by value.
+There is no additional device tensor, staging allocation or increase to the
+symmetric window. CE reuses at most
+`min(num_ranks, num_topk) * num_max_tokens_per_rank * (hidden * 2 + weight_bytes)`
+bytes of that window. The optional FP32 weight plane uses
+`weight_bytes = 4 * num_topk` per row.
+
+The self copy runs on the communication stream. Remote transfers use eight
+lanes with two streams per lane, created lazily and owned by the buffer.
+Completion events join the communication stream before the peer barrier and
+reduction. The returned event includes all copies.
+
+Rebuild the extension and update the headers on every rank. Compare the same
+workload in separate processes, for example
+
+```bash
+EP_USE_COPY_ENGINE=0 python tests/elastic/test_ep.py --dump-api-json
+EP_USE_COPY_ENGINE=1 python tests/elastic/test_ep.py --dump-api-json
+```
+
+Default correctness checks compare against the PCCL reference. Add
+`--test-ce-cases` with CE enabled for extra bitwise comparisons, skewed and
+masked routes, cached handles, asynchronous calls and fallback tests. These
+extra checks allocate a second SM reference buffer and are separate from
+default performance tests.
+
+By default, each combine case prints one complete-API timing summary on rank 0,
+including the actual CE/SM transport, dispatch/allocation mode, mean across all
+ranks and samples, and the mean of the slowest rank in each sample.
+Add `--dump-api-json` to also print `EP_COMBINE_API_JSON` and
+`EP_COMBINE_API_SUMMARY_JSON`, retaining every rank's samples and complete API
+event time, CPU enqueue time and CPU wall time for all three combine cases.
+Timing events are primed and reused; JIT,
+warmups, cache flushes and rank alignment are outside timing. CPU enqueue includes
+Python, event records and the returned-event join; wall time also waits for GPU
+completion. With CE disabled, the original five Kineto outputs are retained.
+With CE enabled, ordinary combine Kineto output reports only the final reduce
+kernel, while reduced combine retains the SM main and final reduce timings.
+The ordinary kernel figures exclude CE DMA and do not measure the complete CE
+transport.
+Use the complete API output for SM/CE comparisons.
+
 ## Environment Variables
 
 Set variables before importing/initializing DeepEP or launching the relevant kernels. Layout/protocol settings must agree across ranks. Some settings are cached on first use, so changing them inside a running process is not a supported way to switch modes.
