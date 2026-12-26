@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent
 TOPOLOGY = {'m890p': 'ICN64_890P_CX8', 'oam810e_eic': '810E_EIC'}
 SELECTORS = {'m890p': 'board-type=ZW-M890P,nic-type=cx8',
              'oam810e_eic': 'board-type=OAM-810E,nic-type=eic'}
+TEST_PLATFORMS = ('all', *SELECTORS)
 NUMERIC = {'--num-pernode', '--num-tokens', '--num-experts', '--num-topk', '--hidden-size', '--ll-with-icn'}
 FLAGS = {'--allow-mnnvl', '--daily', '--without-barrier', '--cross-rack'}
 BASE_ENV = {'NCCL_DEBUG_SUBSYS': 'INIT,PROFILE', 'NCCL_DEBUG': 'TRACE', 'NCCL_COMM_BLOCKING': '1',
@@ -29,6 +30,7 @@ BASE_ENV = {'NCCL_DEBUG_SUBSYS': 'INIT,PROFILE', 'NCCL_DEBUG': 'TRACE', 'NCCL_CO
             'PPU_TEST_UPLOAD': 'false'}
 SHM_ENV = {'NVSHMEM_IBRC_ENABLE_MULTI_PATH': 'true', 'SAILSHMEM_IBGDA_ENABLE_MULTI_PATH': 'true',
            'NVSHMEM_SHARED_RQ': 'false', 'PCCL_ALGO': '^TREE', 'SAILSHMEM_IBRC_ENABLE_MULTI_PATH': '1'}
+EIC_SOCKET_ENV = {'NCCL_SOCKET_FAMILY': 'AF_INET6', 'NCCL_SOCKET_IFNAME': 'bond0'}
 CASE_TIMEOUT = 1800
 SHARD_SIZE = 64
 NAS_METRIC = re.compile(r'(?:intra|inter|ll|v2\.(?:ep|pp|engram|agrs|barrier))\.[a-z0-9_.]{1,120}')
@@ -102,7 +104,9 @@ def load(plan):
     return data
 
 
-def matrix(profile):
+def matrix(profile, *, test_platform='all'):
+    if test_platform not in TEST_PLATFORMS:
+        raise ValueError(f'unknown test platform: {test_platform}')
     rows = []
     revision = None
     for plan in PLANS:
@@ -112,6 +116,8 @@ def matrix(profile):
             raise ValueError('mixed source revisions')
         revision = src
         nodes, platform = data['nodes'], data['platform']
+        if test_platform != 'all' and platform != test_platform:
+            continue
         if profile == 'daily' and (nodes > 4 or 'multi2rack' in plan):
             continue
         count = len(data['cases'])
@@ -144,12 +150,12 @@ def rack_placement(plan, platform):
     return {'rack_policy': 'same' if platform == 'm890p' else '', 'rack_count': ''}
 
 
-def selection(profile, artifact_id, source, wheel, matrix_json):
+def selection(profile, artifact_id, source, wheel, matrix_json, *, test_platform='all'):
     if not re.fullmatch(r'[1-9][0-9]*', str(artifact_id)) or not re.fullmatch(r'[0-9a-f]{40}', source):
         raise ValueError('invalid wheel artifact ID or source revision')
     if not re.fullmatch(r'[0-9a-f]{64}', wheel):
         raise ValueError('invalid wheel SHA-256')
-    actual = matrix(profile)
+    actual = matrix(profile, test_platform=test_platform)
     if json.loads(matrix_json) != actual:
         raise ValueError('prepared matrix does not match the selected Case definitions')
     groups = []
@@ -319,6 +325,11 @@ def run_worker(data, case_index, expected_rank):
     if data['platform'] == 'm890p':
         env.update(SHM_ENV)
     env.update(case['env'])
+    if data['platform'] == 'oam810e_eic':
+        # Apply after worker setup (which selects the default-route interface) and Case overrides.
+        env.update(EIC_SOCKET_ENV)
+        settings = ' '.join(f'{key}={env[key]}' for key in EIC_SOCKET_ENV)
+        print(f'EIC worker rank {expected_rank}: {settings}', flush=True)
     env.update(MASTER_ADDR=address, MASTER_PORT=str(port), PYTHONUNBUFFERED='1')
     timeout = ['timeout', '--kill-after=20s', f'{CASE_TIMEOUT}s']
     return subprocess.call([*timeout, sys.executable, '-u', str(script), *case['args']], cwd='/tmp', env=env)
@@ -410,6 +421,8 @@ def main():
     selected = sub.add_parser('selection')
     selected.add_argument('profile', choices=['smoke', 'daily', 'full'])
     selected.add_argument('cache', type=Path)
+    for command in (select, selected):
+        command.add_argument('--platform', choices=TEST_PLATFORMS, default='all')
     check = sub.add_parser('reconcile')
     check.add_argument('cache', type=Path)
     check.add_argument('digest')
@@ -432,11 +445,11 @@ def main():
             p.add_argument('rank', type=int)
     args = parser.parse_args()
     if args.command == 'matrix':
-        print(json.dumps(matrix(args.profile), separators=(',', ':')))
+        print(json.dumps(matrix(args.profile, test_platform=args.platform), separators=(',', ':')))
         return 0
     if args.command == 'selection':
         value = selection(args.profile, os.environ['BUILD_ARTIFACT_ID'], os.environ['DEEPEP_REVISION'],
-                          os.environ['EXPECTED_WHEEL_SHA256'], os.environ['DAILY_MATRIX'])
+                          os.environ['EXPECTED_WHEEL_SHA256'], os.environ['DAILY_MATRIX'], test_platform=args.platform)
         digest = stage_selection(value, args.cache)
         for parent in (args.cache.parent.parent, args.cache.parent, args.cache):
             verify_reader_access(parent)
