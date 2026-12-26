@@ -21,7 +21,7 @@ DeepEP-for-sail adapts these capabilities to T-Head PPU hardware, ICN Link, the 
 ### PPU-specific extensions
 
 - **Communication backend**
-  - **Legacy V1**: build-time choice of `sailshmem` or `pccl_gin`.
+  - **Legacy V1**: build-time choice of `sailshmem` (default) or `pccl_gin` (experimental).
   - **V2**: PCCL GIN, independently of the selected Legacy backend.
 - **Kernel compilation**
   - **Legacy V1**: AOT and JIT implementations; JIT is the current default.
@@ -57,7 +57,7 @@ These are hardware capabilities, not a promise that every API supports every for
 
 - **Intranode/scale-up** communication uses ICN Link.
 - **Internode/scale-out** deployments can use Mellanox CX6/CX7 RDMA NICs, Alibaba Cloud EIC, or T-HEAD SNIC, with a compatible communication-library/provider release.
-- **M890 ICN-only supernodes** can span multiple hosts through ICN Switch. For Legacy, set `DEEPEP_NUM_MAX_ICN_PEERS` to the EP group size before sizing and constructing buffers when treating such a group as one intranode domain. All ranks must use the same setting, and every peer must be ICN/P2P-reachable.
+- **M890 ICN-only supernodes** can span multiple hosts through ICN Switch. For Legacy, `Buffer` automatically probes cross-host `HG_MEM_HANDLE_TYPE_FABRIC` reachability and defaults to multi-node intranode mode (up to 64 ranks, including dual-purpose `low_latency_mode=True` buffers with non-zero `num_nvl_bytes`) without setting `DEEPEP_NUM_MAX_ICN_PEERS`, scaling `num_nvl_bytes` across the detected hosts accordingly. Set `DEEPEP_USE_INTERNODE=1` to force the RDMA internode path; `DEEPEP_NUM_MAX_ICN_PEERS` remains available as an explicit sizing override.
 
 ## Performance
 
@@ -148,7 +148,7 @@ Use the [Legacy intranode benchmark](tests/legacy/test_intranode.py), [Legacy in
 | Required functionality | Dependencies |
 | :--- | :--- |
 | Legacy V1 with `DEEPEP_BACKEND=sailshmem` (default) | sailSHMEM headers, host library, and device library matched to the SAIL SDK |
-| Legacy V1 with `DEEPEP_BACKEND=pccl_gin` | PCCL with GIN device APIs; no sailSHMEM dependency in this build |
+| Legacy V1 with `DEEPEP_BACKEND=pccl_gin` (experimental) | PCCL with GIN device APIs; no sailSHMEM dependency in this build |
 | V2 `ElasticBuffer` | PCCL with GIN device APIs, regardless of the Legacy backend |
 | Legacy sailSHMEM and V2 in the same wheel | Both sailSHMEM and GIN-capable PCCL |
 
@@ -198,7 +198,7 @@ DEEPEP_LAUNCHER_TEST_BACKEND=nccl python tests/test_distributed_launcher.py
 ### Installation
 
 ```bash
-DEEPEP_BACKEND=pccl_gin python setup.py bdist_wheel
+DEEPEP_BACKEND=sailshmem python setup.py bdist_wheel
 python -m pip install --no-deps dist/deep_ep-*.whl
 ```
 
@@ -469,10 +469,11 @@ Communication-library-specific NIC/provider settings are configured in sailSHMEM
 
 | Variable | Default | Description |
 | :---: | :---: | :---: |
-| `DEEPEP_BACKEND` | Compiled backend | `sailshmem` or `pccl_gin`; overrides the `Buffer(backend=...)` argument, but must match the wheel |
+| `DEEPEP_BACKEND` | Compiled backend | `sailshmem` (default) or `pccl_gin` (experimental); overrides the `Buffer(backend=...)` argument, but must match the wheel |
 | `DEEPEP_USE_JIT` | `1` | Select Legacy JIT; `0` selects AOT only if it was included at build time |
 | `DEEPEP_DISABLE_NETWORK` | `0` | Skip Legacy sailSHMEM network initialization for an ICN-only deployment; cannot make RDMA traffic work without a network |
-| `DEEPEP_NUM_MAX_ICN_PEERS` | Detected device count | Override ICN-domain sizing; cross-host intranode mode requires a value equal to the EP group size, at most `64`, with full peer reachability |
+| `DEEPEP_USE_INTERNODE` | `0` | Force the Legacy RDMA internode path and skip automatic multi-node Fabric intranode promotion (takes precedence over `DEEPEP_NUM_MAX_ICN_PEERS` for mode selection) |
+| `DEEPEP_NUM_MAX_ICN_PEERS` | Unset (detected device count) | Optional override for ICN-domain sizing (e.g., when each host runs fewer EP ranks than visible devices, such as TPxEP or partial-node jobs) that bypasses Fabric auto-detection; explicit cross-host intranode mode requires setting it consistently before `Config` sizing and `Buffer` construction to a supported EP group size (powers of two up to `64`) with full peer reachability |
 | `DEEPEP_NUM_QPS` | Derived | Legacy PCCL GIN context count; Python defaults to `max(num_qps_per_rank // 4, 4)` |
 | `DEEPEP_PLATFORM` | Auto-detected | Intranode tuning profile: `810`, `810e`, `890L`, `890P`, or `default` |
 | `DEEPEP_TIMEOUT_SECONDS` | Unset | Legacy timeout override in seconds; takes precedence over `Buffer.set_timeout_seconds`; `-1` disables supported dispatch/combine timeouts |
