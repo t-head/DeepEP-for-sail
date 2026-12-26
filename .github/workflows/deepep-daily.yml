@@ -14,6 +14,11 @@ on:
         type: choice
         options: [smoke, daily, full]
         default: smoke
+      platform:
+        description: Test hardware (default runs all platforms in the selected profile)
+        type: choice
+        options: [all, oam810e_eic, m890p]
+        default: all
   # Explicit pre-merge opt-in: a new workflow cannot be dispatched until it is on main.
   push:
     branches: [ci/deepep-daily-nightly-sanitized, 'ci/deepep-daily-*']
@@ -29,6 +34,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  DAILY_PLATFORM: ${{ inputs.platform || 'all' }}
   IMAGE: download.t-head.cn/docker_release/pytorch:2.14.1-ubuntu24.04-hggcrt3-py312-sdk2.2.2
   PCCL_ARCHIVE: pccl_hggcrt13_ubuntu2404.tar.gz
   PCCL_PACKAGE: pccl_hggcrt13_ubuntu2404.zip
@@ -164,7 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B -m unittest discover -s DeepEP/.github/xtest/daily -p 'test_*.py'
-          matrix=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py matrix "$PROFILE")
+          matrix=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py matrix "$PROFILE" --platform "$DAILY_PLATFORM")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   sailshmem:
@@ -613,7 +619,7 @@ jobs:
           # The NAS reader can traverse these roots; different worker UIDs can
           # create their own shard directories without replacing other shards.
           chmod 1777 "$root" "$root/deepep-daily-results"
-          digest=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py selection "$DAILY_PROFILE" "$root/cache/case-groups")
+          digest=$(python3 -B DeepEP/.github/xtest/daily/run_cases.py selection "$DAILY_PROFILE" "$root/cache/case-groups" --platform "$DAILY_PLATFORM")
           [[ $digest =~ ^[a-f0-9]{64}$ ]]
           echo "groups_sha256=$digest" >> "$GITHUB_OUTPUT"
           echo "GROUPS_SHA256: $digest"

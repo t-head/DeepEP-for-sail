@@ -66,6 +66,16 @@ class TestDaily(unittest.TestCase):
                             self.assertEqual(group['rack_count'], '')
                             self.assertEqual(group['rack_policy'], '' if plan.startswith('eic-') else 'same')
 
+    def test_daily_selection_can_target_eic_only(self):
+        rows = matrix('daily', test_platform='oam810e_eic')
+        self.assertEqual(rows['include'], [g for g in matrix('daily')['include'] if g['platform'] == 'oam810e_eic'])
+        args = ('daily', '123', 'a' * 40, 'b' * 64, json.dumps(rows))
+        value = selection(*args, test_platform='oam810e_eic')
+        self.assertEqual(value['profile'], 'daily')
+        self.assertEqual([(g['id'], g['case_count']) for g in value['groups']], [('eic-nodes2-01', 46)])
+        with self.assertRaisesRegex(ValueError, 'prepared matrix'):
+            selection(*args)
+
     def test_shm_export_uses_public_platform_names(self):
         legacy = 'test_ppu_inter_SHM_SOURCEBOARD1_experts128_ranks64_nodes8_tokens4K'
         elastic = 'test_ppu_V2_elastic_ep_hybrid_SHM_rack2_SOURCEBOARD1_ranks32_nodes4_tokens16'
@@ -297,9 +307,18 @@ class TestDaily(unittest.TestCase):
     def test_worker_uses_case_argv_and_transport_mode_without_shell(self):
         data = load('eic-nodes2')
         env = {'WORLD_SIZE': '2', 'NPROC_PER_NODE': '16', 'RANK': '1',
-               'MASTER_ADDR': 'node-a', 'MASTER_PORT': '29500'}
+               'MASTER_ADDR': 'node-a', 'MASTER_PORT': '29500',
+               'NCCL_SOCKET_FAMILY': 'AF_INET', 'NCCL_SOCKET_IFNAME': 'eth0'}
         with patch.dict(os.environ, env, clear=True), patch('run_cases.subprocess.call', return_value=0) as launch:
-            self.assertEqual(run_worker(data, 0, 1), 0)
+            for rank in range(2):
+                os.environ['RANK'] = str(rank)
+                with self.subTest(rank=rank), contextlib.redirect_stdout(io.StringIO()) as log:
+                    self.assertEqual(run_worker(data, 0, rank), 0)
+                    worker_env = launch.call_args.kwargs['env']
+                    self.assertEqual(worker_env['NCCL_SOCKET_FAMILY'], 'AF_INET6')
+                    self.assertEqual(worker_env['NCCL_SOCKET_IFNAME'], 'bond0')
+                    self.assertIn(f'EIC worker rank {rank}: NCCL_SOCKET_FAMILY=AF_INET6 NCCL_SOCKET_IFNAME=bond0',
+                                  log.getvalue())
             with self.assertRaises(RuntimeError):
                 run_worker(data, 0, 0)
         argv = launch.call_args.args[0]
@@ -308,6 +327,15 @@ class TestDaily(unittest.TestCase):
         self.assertNotIn('--MODE', argv)
         self.assertEqual(launch.call_args.kwargs['env']['DEEPEP_INTERNODE_TRANSPORT_MODE'], '1')
         self.assertNotIn('SAILSHMEM_IBRC_ENABLE_MULTI_PATH', launch.call_args.kwargs['env'])
+
+    def test_m890p_worker_keeps_existing_socket_settings(self):
+        data = load('shm-single')
+        env = {'WORLD_SIZE': '1', 'NPROC_PER_NODE': '8', 'RANK': '0', 'MASTER_ADDR': 'localhost',
+               'MASTER_PORT': '29500', 'NCCL_SOCKET_IFNAME': 'eth0'}
+        with patch.dict(os.environ, env, clear=True), patch('run_cases.subprocess.call', return_value=0) as launch:
+            self.assertEqual(run_worker(data, 0, 0), 0)
+        self.assertEqual(launch.call_args.kwargs['env']['NCCL_SOCKET_IFNAME'], 'eth0')
+        self.assertNotIn('NCCL_SOCKET_FAMILY', launch.call_args.kwargs['env'])
 
 
 if __name__ == '__main__':
