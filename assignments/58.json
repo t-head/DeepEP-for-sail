@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "212939b610aebb99c84a9a929cb2e8574679712f",
+    "input_fingerprint": "cc7661481619bfb88f457e71af6b0bbda292a3b625e33a6d6dca88daabf4b69b",
+    "omitted_patches": [],
+    "pr_number": 58,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "**ci** is primary because all substantive changes are CI/test orchestration under `.github`: `.github/workflows/deepep-daily.yml` adds a manual `platform` input and threads `--platform` into matrix/selection generation, while `.github/xtest/daily/run_cases.py` updates daily case selection and worker launch env to apply/log EIC IPv6 socket settings for the daily benchmark path; `.github/xtest/daily/test_daily.py` only validates this workflow-side behavior. This is EIC-targeted CI configuration, not provider protocol/runtime implementation changes."
+    },
+    "run_number": 202
+  },
+  "pending_run_id": 51956301659,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
