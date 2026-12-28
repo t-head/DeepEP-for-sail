@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "821248af9b2c56c019e0b65fbb6b0acb73305a9b",
+    "input_fingerprint": "8f9351d7d739e2a8c59213de2a8c1d2b2b07045f6e6b09e91089f75aca3a934e",
+    "omitted_patches": [],
+    "pr_number": 59,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "**ci**: `.github/xtest/daily/run_cases.py` changes the daily profile filter from `nodes > 4` to `nodes > 8`, and `.github/xtest/daily/test_daily.py` plus `.github/workflows/deepep-daily.yml`/`.github/xtest/daily/README.md` update matrix totals, shard expectations, and workflow-facing profile description; this is CI/CD test-orchestration scope under `.github`, not library communication/runtime/provider behavior."
+    },
+    "run_number": 208
+  },
+  "pending_run_id": 52263348217,
+  "reviewers": {
+    "ci": 333302477
+  }
+}
