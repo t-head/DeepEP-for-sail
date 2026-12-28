@@ -12,6 +12,7 @@
 #include "../kernels/elastic/api.hpp"
 #include "../utils/event.hpp"
 #include "utils.hpp"
+#include "agrs.hpp"
 
 namespace deep_ep::elastic {
 
@@ -72,6 +73,7 @@ class ElasticBuffer {
     int num_max_agrs_per_session = 0;
     int agrs_session_idx = 0;
     bool agrs_in_session = false;
+    std::vector<at::cuda::CUDAStream> agrs_workers;
 
     // AGRS in-session settings
     int64_t agrs_buffer_offset = 0;
@@ -332,7 +334,7 @@ public:
     }
 
     void agrs_set_config(const int64_t& num_max_session_bytes,
-                         const int& new_num_max_agrs_per_session) {
+                         const int& new_num_max_agrs_per_session, int num_copy_streams) {
         // Flush previous operations
         barrier(true, true);
 
@@ -341,6 +343,10 @@ public:
         EP_HOST_ASSERT(num_max_session_bytes <= num_buffer_bytes);
         EP_HOST_ASSERT(new_num_max_agrs_per_session <= layout::WorkspaceLayout::kNumMaxInflightAGRS);
         EP_HOST_ASSERT(pccl_context->num_nvl_ranks == pccl_context->num_ranks);
+        EP_HOST_ASSERT(num_copy_streams >= 1 and num_copy_streams <= agrs::kMaxStreams);
+        agrs_workers.clear();
+        for (int i = 1; i < std::min(num_copy_streams, pccl_context->num_ranks - 1); ++i)
+            agrs_workers.push_back(at::cuda::getStreamFromPool(false, comm_stream.device_index()));
         this->num_max_agrs_session_bytes = math::align<int64_t>(num_max_session_bytes, 32);
         this->num_max_agrs_per_session = new_num_max_agrs_per_session;
     }
@@ -382,8 +388,8 @@ public:
         out.reserve(num_bytes_list.size());
         int64_t offset = agrs_buffer_offset;
         for (const auto& num_bytes: num_bytes_list) {
-            EP_HOST_ASSERT(num_bytes % 32 == 0);
-            EP_HOST_ASSERT(offset + num_bytes * pccl_context->num_ranks <= num_max_agrs_session_bytes and
+            EP_HOST_ASSERT(num_bytes >= 0 and num_bytes % 32 == 0);
+            EP_HOST_ASSERT(num_bytes <= (num_max_agrs_session_bytes - offset) / pccl_context->num_ranks and
                            agrs_buffer_slot_idx < num_max_agrs_per_session and
                            "Not enough session buffer size. Did you forget to flush session?");
             out.push_back(torch::from_blob(math::advance_ptr(buffer, offset + num_bytes * pccl_context->rank_idx),
@@ -394,82 +400,88 @@ public:
     }
 
     std::pair<std::vector<torch::Tensor>, std::function<void()>>
-    all_gather(const std::vector<torch::Tensor>& tensors) {
+    all_gather(const std::vector<torch::Tensor>& tensors, int num_sms) {
+        using hggc_driver::AGRSBatch;
         const int num_tensors = tensors.size();
-        EP_HOST_ASSERT(num_max_agrs_session_bytes > 0 and num_max_agrs_per_session > 0 and agrs_in_session);
-        EP_HOST_ASSERT(num_tensors >= 1);
+        const int ranks = pccl_context->num_ranks, rank = pccl_context->rank_idx;
+        EP_HOST_ASSERT(num_max_agrs_session_bytes > 0 and agrs_in_session and num_tensors >= 1);
+        EP_HOST_ASSERT(agrs_buffer_slot_idx < num_max_agrs_per_session);
+        EP_HOST_ASSERT(num_sms == 0 or (num_sms > 0 and num_sms <= jit::device_runtime->get_num_sms()));
 
-        int num_copies = 0;
-        std::vector<int64_t> offset(num_tensors);
-        for (int i = 0; i < num_tensors; ++ i) {
-            const auto& x = tensors[i];
-            EP_HOST_ASSERT(x.is_contiguous());
-            EP_HOST_ASSERT(x.is_cuda() and x.nbytes() % 32 == 0);
-
-            const auto x_offset = math::ptr_diff(x.data_ptr(), buffer);
-            const bool is_inplace = 0 <= x_offset and x_offset < num_max_agrs_session_bytes;
-            offset[i] = agrs_buffer_offset;
-            num_copies += pccl_context->num_ranks - is_inplace;
-            agrs_buffer_offset += x.nbytes() * pccl_context->num_ranks;
-            EP_HOST_ASSERT(not is_inplace or x.data_ptr() == math::advance_ptr(buffer, offset[i] + x.nbytes() * pccl_context->rank_idx));
+        // Validate the whole call before consuming any session space.
+        const auto base = reinterpret_cast<uintptr_t>(buffer);
+        int64_t end = agrs_buffer_offset, largest = 0;
+        bool external = false, aligned = true;
+        std::vector<agrs::Shard> shards;
+        shards.reserve(num_tensors);
+        for (const auto& x : tensors) {
+            EP_HOST_ASSERT(x.is_cuda() and x.get_device() == comm_stream.device_index() and x.is_contiguous());
+            EP_HOST_ASSERT(x.nbytes() % 32 == 0 and x.nbytes() <= (num_max_agrs_session_bytes - end) / ranks);
+            const int64_t bytes = x.nbytes();
+            const int64_t offset = end + bytes * rank;
+            auto* src = static_cast<uint8_t*>(x.data_ptr());
+            const auto addr = reinterpret_cast<uintptr_t>(src);
+            if (bytes and addr != base + offset) {
+                EP_HOST_ASSERT(agrs::outside_session(addr, bytes, base, num_max_agrs_session_bytes));
+                external = true;
+            }
+            aligned &= addr % 16 == 0;
+            largest = std::max(largest, bytes);
+            shards.push_back({src, offset, bytes});
+            end += bytes * ranks;
         }
-        EP_HOST_ASSERT(agrs_buffer_offset <= num_max_agrs_session_bytes and
-                       agrs_buffer_slot_idx < num_max_agrs_per_session and
-                       "Not enough session buffer size. Did you forget to flush session?");
 
-        // Wait compute stream
-        const auto compute_stream = at::cuda::getCurrentCUDAStream();
-        stream_wait(comm_stream, compute_stream);
-
-        // Send data to all ranks
-        std::vector<size_t> sizes(num_copies);
-        std::vector<void*> dst_ptrs(num_copies), src_ptrs(num_copies);
-        int count = 0;
-        for (int i = 0; i < pccl_context->num_ranks; ++ i) {
-            for (int j = 0; j < num_tensors; ++ j) {
-                const auto& x = tensors[j];
-                const auto dst_rank_idx = (pccl_context->rank_idx + i) % pccl_context->num_ranks;
-                void* src_ptr = x.data_ptr();
-                void* dst_ptr =
-                    pccl_context->get_sym_ptr(math::advance_ptr(buffer, offset[j] + x.nbytes() * pccl_context->rank_idx), dst_rank_idx);
-                if (src_ptr != dst_ptr) {
-                    src_ptrs[count] = src_ptr;
-                    dst_ptrs[count] = dst_ptr;
-                    sizes[count] = x.nbytes();
-                    count += 1;
-                }
+        // The caller may drop external inputs before invoking the handle.
+        // All CE workers rejoin comm_stream before the completion event.
+        if (external) {
+            for (int i = 0; i < num_tensors; ++i) {
+                const auto& shard = shards[i];
+                if (shard.bytes and shard.src != math::advance_ptr(buffer, shard.dst_offset))
+                    tensors[i].record_stream(comm_stream);
             }
         }
-        hggcMemcpyAttributes attrs = {
-            .srcAccessOrder = hggcMemcpySrcAccessOrderStream,
-            .flags = hggcMemcpyFlagPreferOverlapWithCompute
-        };
-#if defined(HGGCRT_VERSION) and HGGCRT_VERSION >= 13000
-        HGGC_RUNTIME_CHECK(hggcMemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes.data(), num_copies, attrs, comm_stream));
-#else
-        HGGC_RUNTIME_CHECK(hggcMemcpyBatchAsync(dst_ptrs.data(), src_ptrs.data(), sizes.data(), num_copies, attrs, nullptr, comm_stream));
-#endif
-
-        // Wait for data from other ranks
+        const int64_t total = (end - agrs_buffer_offset) / ranks;
+        const bool eligible = num_sms > 0 and ranks == AGRSBatch::kRanks and
+                              pccl_context->num_scaleout_ranks == 1 and pccl_context->is_scaleup_nvlink and
+                              jit::device_runtime->get_arch_pair() == std::make_pair(9, 0) and aligned and total > 0 and
+                              num_tensors <= AGRSBatch::kMaxShards;
+        const int blocks = eligible ? agrs::trcp_blocks(num_sms, external, total, largest) : 0;
+        const auto compute_stream = at::cuda::getCurrentCUDAStream();
+        stream_wait(comm_stream, compute_stream);
         const int current_session = agrs_session_idx;
-        const int slot_idx = agrs_buffer_slot_idx;
-        agrs_buffer_slot_idx += 1;
-        std::vector<void*> write_ptrs(pccl_context->num_ranks - 1);
-        std::vector<void*> wait_ptrs(pccl_context->num_ranks - 1);
-        for (int i = 0; i < pccl_context->num_ranks - 1; ++ i) {
-            const auto dst_rank_idx = (pccl_context->rank_idx + i + 1) % pccl_context->num_ranks;
-            write_ptrs[i] = pccl_context->get_sym_ptr(
-                workspace_layout_wo_expert->get_agrs_recv_signal_ptr(slot_idx, pccl_context->rank_idx), dst_rank_idx);
-            wait_ptrs[i] = workspace_layout_wo_expert->get_agrs_recv_signal_ptr(slot_idx, dst_rank_idx);
+        auto* signals = workspace_layout_wo_expert->get_agrs_recv_signal_ptr(agrs_buffer_slot_idx, 0);
+        if (blocks > 0) {
+            AGRSBatch batch{};
+            batch.rank = rank;
+            batch.session = current_session;
+            batch.count = num_tensors;
+            std::copy(shards.begin(), shards.end(), batch.shards);
+            for (int p = 0; p < ranks; ++p) {
+                batch.buffers[p] = static_cast<uint8_t*>(pccl_context->get_sym_ptr(buffer, p));
+                batch.signals[p] = static_cast<int*>(pccl_context->get_sym_ptr(signals, p));
+            }
+            const int threads = external and largest >= (512 << 10) ? 512 : 256;
+            hggc_driver::launch_agrs(comm_stream, batch, blocks, threads);
+        } else {
+            agrs::copy_shards(shards, *pccl_context, buffer, comm_stream, agrs_workers, total);
+            std::vector<void*> write_ptrs(ranks - 1), wait_ptrs(ranks - 1);
+            for (int i = 0; i < ranks - 1; ++i) {
+                const int peer = (rank + i + 1) % ranks;
+                write_ptrs[i] = pccl_context->get_sym_ptr(signals + rank, peer);
+                wait_ptrs[i] = signals + peer;
+            }
+            hggc_driver::kernel_notify_and_wait(comm_stream, write_ptrs, wait_ptrs, current_session, agrs_signal_scratch);
         }
-        hggc_driver::kernel_notify_and_wait(comm_stream, write_ptrs, wait_ptrs, current_session, agrs_signal_scratch);
+        agrs_buffer_offset = end;
+        ++agrs_buffer_slot_idx;
 
         // Build output tensors eagerly
         std::vector<torch::Tensor> out(num_tensors);
         for (int i = 0; i < num_tensors; ++ i) {
             auto shape = tensors[i].sizes().vec();
             shape.insert(shape.begin(), pccl_context->num_ranks);
-            out[i] = torch::from_blob(math::advance_ptr(buffer, offset[i]), shape, tensors[i].options());
+            const auto output_offset = shards[i].dst_offset - rank * shards[i].bytes;
+            out[i] = torch::from_blob(math::advance_ptr(buffer, output_offset), shape, tensors[i].options());
         }
 
         // Return tensors and a handle to wait for data arrival
@@ -1306,9 +1318,10 @@ static void register_apis(pybind11::module_& m) {
         .def("pp_recv", &ElasticBuffer::pp_recv)
         .def("create_agrs_session", &ElasticBuffer::create_agrs_session)
         .def("destroy_agrs_session", &ElasticBuffer::destroy_agrs_session)
-        .def("agrs_set_config", &ElasticBuffer::agrs_set_config)
+        .def("agrs_set_config", &ElasticBuffer::agrs_set_config, pybind11::arg("num_max_session_bytes"),
+             pybind11::arg("num_max_all_gathers_per_session"), pybind11::arg("num_copy_streams") = 1)
         .def("agrs_get_inplace_tensor", &ElasticBuffer::agrs_get_inplace_tensor)
-        .def("all_gather", &ElasticBuffer::all_gather)
+        .def("all_gather", &ElasticBuffer::all_gather, pybind11::arg("tensors"), pybind11::arg("num_sms") = 0)
         .def("dispatch", &ElasticBuffer::dispatch)
         .def("combine", &ElasticBuffer::combine);
     m.def("calculate_elastic_buffer_size", &ElasticBuffer::calculate_buffer_size);

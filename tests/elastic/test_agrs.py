@@ -58,7 +58,7 @@ def generate_stress_ops(
 def do_all_gather(buffer: deep_ep.ElasticBuffer,
                   is_inplace: bool, is_batched: bool,
                   tensors: tuple[torch.Tensor, ...],
-                  start_event: torch.cuda.Event | None = None):
+                  num_sms: int, start_event: torch.cuda.Event | None = None):
     # Copy into buffer if inplace
     if is_inplace:
         ag_tensors = buffer.agrs_get_inplace_tensor(tuple(t.shape for t in tensors), torch.bfloat16)
@@ -74,12 +74,12 @@ def do_all_gather(buffer: deep_ep.ElasticBuffer,
 
     # Do all-gather
     if is_batched:
-        *out_tensors, handle = buffer.all_gather(ag_tensors)
+        *out_tensors, handle = buffer.all_gather(ag_tensors, num_sms=num_sms)
         return out_tensors, [handle]
     else:
         out_tensors, handles = [], []
         for t in ag_tensors:
-            out_tensor, handle = buffer.all_gather(t)
+            out_tensor, handle = buffer.all_gather(t, num_sms=num_sms)
             out_tensors.append(out_tensor)
             handles.append(handle)
         return out_tensors, handles
@@ -104,7 +104,27 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Create buffer
     buffer = deep_ep.ElasticBuffer(group, explicitly_destroy=True, num_bytes=num_max_session_bytes)
-    buffer.agrs_set_config(num_max_session_bytes, num_max_inflight_agrs)
+    buffer.agrs_set_config(num_max_session_bytes, num_max_inflight_agrs, num_copy_streams=args.num_copy_streams)
+
+    # Reuse the same slot across sessions with mixed CE/TRCP ranks and
+    # mixed external/in-place shards. Cover chunk tails and descriptor limits.
+    for step, sizes in enumerate(((32, 65536, 65568, 524288), (4096,) * 64, (32,) * 65,
+                                  (32, 1048608), (32, 65568, 2097152))):
+        with buffer.agrs_new_session():
+            local = buffer.agrs_get_inplace_tensor(tuple((n,) for n in sizes), torch.uint8)
+            inputs = []
+            for j, (slot, n) in enumerate(zip(local, sizes, strict=True)):
+                if j % 2:
+                    # Force an unaligned CE fallback on one peer only.
+                    pad = int(rank_idx == 0 and step == 3)
+                    slot = torch.empty(n + pad, dtype=torch.uint8, device='cuda')[pad:]
+                inputs.append(slot.fill_((rank_idx + j + step) % 256))
+            budget = 0 if step == 0 and rank_idx % 2 else args.num_sms
+            *outputs, wait = buffer.all_gather(inputs, num_sms=budget)
+            wait()
+            for j, output in enumerate(outputs):
+                expected = (torch.arange(num_ranks, device='cuda') + j + step).to(torch.uint8)
+                assert torch.equal(output, expected[:, None].expand(num_ranks, sizes[j]))
 
     # Run stress tests
     dist_print('Running stress tests:', once_in_node=True)
@@ -122,7 +142,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 buffer.destroy_agrs_session()
             elif op == 'ag':
                 is_inplace, is_batched = random.random() < 0.5, random.random() < 0.8
-                handles[indices] = do_all_gather(buffer, is_inplace, is_batched, tuple(tensors[i] for i in indices))
+                handles[indices] = do_all_gather(buffer, is_inplace, is_batched, tuple(tensors[i] for i in indices), args.num_sms)
             elif op == 'fetch':
                 out_tensors, wait_handles = handles[indices]
                 for h in wait_handles:
@@ -144,7 +164,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     num_max_session_bytes = deep_ep.ElasticBuffer.get_agrs_buffer_size_hint(
         group, (2 ** 26) * group.size() * num_max_inflight_agrs)
     buffer = deep_ep.ElasticBuffer(group, explicitly_destroy=True, num_bytes=num_max_session_bytes)
-    buffer.agrs_set_config(num_max_session_bytes, num_max_inflight_agrs)
+    buffer.agrs_set_config(num_max_session_bytes, num_max_inflight_agrs, num_copy_streams=args.num_copy_streams)
     for num_bytes in (2 ** p for p in range(20, 27)):
         # Create tensors
         shape = (num_bytes // 2, )
@@ -160,7 +180,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
                 for i in range(num_tests):
                     with buffer.agrs_new_session():
-                        _, wait_handles = do_all_gather(buffer, is_inplace, is_batched, tensors, start_event=start_events[i])
+                        _, wait_handles = do_all_gather(buffer, is_inplace, is_batched, tensors, args.num_sms, start_event=start_events[i])
                         for h in wait_handles:
                             h()
                     end_events[i].record()
@@ -169,7 +189,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
                 times = np.array([s.elapsed_time(e) / 1e3 for s, e in zip(start_events, end_events, strict=True)])[1:]
                 avg_t = np.average(times)
                 unit = ('MB', 1e6) if num_bytes >= 1e6 else ('KB', 1e3)
-                bandwidth_info = f', {num_bytes * num_ranks * num_max_inflight_agrs / avg_t / 1e9:.3f} GB/s' if num_ranks > 1 else ''
+                payload = num_bytes * (num_ranks - 1) * num_max_inflight_agrs
+                bandwidth_info = f', ICN payload: {payload / avg_t / 1e9:.3f} GB/s per rank'
 
                 dist_print(
                     f' > Rank: {rank_idx:3}/{num_ranks:3} | '
@@ -186,6 +207,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Test all_gather kernels')
+    parser.add_argument('--num-copy-streams', type=int, choices=range(1, 5), default=1)
+    parser.add_argument('--num-sms', type=int, default=0)
     parser.add_argument('--num-processes', type=int, default=8)
     parser.add_argument('--num-max-inflight-agrs', type=int, default=4)
     parser.add_argument('--num-stress-iterations', type=int, default=4)

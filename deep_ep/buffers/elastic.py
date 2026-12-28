@@ -473,15 +473,17 @@ class ElasticBuffer:
             self.runtime.destroy_agrs_session()
 
     def agrs_set_config(self, num_max_session_bytes: int,
-                        num_max_all_gathers_per_session: int) -> None:
+                        num_max_all_gathers_per_session: int, *, num_copy_streams: int = 1) -> None:
         """
         (Experimental) Configure AGRS session parameters. Includes a barrier to flush previous operations.
 
         Arguments:
             num_max_session_bytes: the maximum total bytes of gathered tensors per session.
             num_max_all_gathers_per_session: the maximum number of all-gather operations per session.
+            num_copy_streams: maximum CE streams including the communication stream (1 to 4).
+                Small transfers use a single batch even when more streams are available.
         """
-        self.runtime.agrs_set_config(num_max_session_bytes, num_max_all_gathers_per_session)
+        self.runtime.agrs_set_config(num_max_session_bytes, num_max_all_gathers_per_session, num_copy_streams)
 
     # noinspection PyTypeChecker
     def agrs_get_inplace_tensor(self,
@@ -508,14 +510,18 @@ class ElasticBuffer:
         out = tuple(tensor.view(dtype).view(shape) for tensor, shape in zip(tensors, shapes, strict=True))
         return out if is_batched_mode else out[0]
 
-    def all_gather(self, t: Union[torch.Tensor, Sequence[torch.Tensor]]):
+    def all_gather(self, t: Union[torch.Tensor, Sequence[torch.Tensor]], *, num_sms: int = 0):
         """
         (Experimental) Perform an all-gather operation within an active AGRS session.
         Each rank's data is gathered to all ranks via NVLink symmetric memory.
 
         Arguments:
             t: a single tensor or a sequence of tensors to all-gather. Each tensor must be contiguous and
-                CUDA-allocated, with `nbytes` aligned to 32 bytes.
+                CUDA-allocated, with `nbytes` aligned to 32 bytes. Use the exact local slot from
+                agrs_get_inplace_tensor or a source outside the session buffer.
+            num_sms: maximum TRCP blocks. Zero selects CE. Positive values allow TRCP on
+                eight PPU 1.7 ranks in one ICN domain with up to 64 aligned inputs.
+                Unsupported layouts and insufficient budgets fall back to CE.
 
         Returns:
             For a single tensor: `(gathered, handle)` where `gathered` has an extra leading dimension of
@@ -523,11 +529,11 @@ class ElasticBuffer:
             For a sequence: `(*gathered_tensors, handle)` with one gathered tensor per input.
         """
         if isinstance(t, torch.Tensor):
-            tensors, handle = self.runtime.all_gather((t,))
+            tensors, handle = self.runtime.all_gather((t,), num_sms)
             return tensors[0], handle
 
         # Batched
-        tensors, handle = self.runtime.all_gather(t)
+        tensors, handle = self.runtime.all_gather(t, num_sms)
         return *tensors, handle
 
     @weak_lru(maxsize=None)
