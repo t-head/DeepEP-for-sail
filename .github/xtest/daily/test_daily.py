@@ -41,10 +41,11 @@ class TestDaily(unittest.TestCase):
                   'shm-v2-nodes4': 40, 'shm-v2-nodes8': 40, 'shm-v2-multi2rack-nodes4': 15,
                   'shm-v2-sm-single': 40, 'shm-v2-sm-nodes2': 40, 'shm-v2-sm-nodes4': 40,
                   'shm-v2-sm-nodes8': 40, 'shm-v2-sm-multi2rack-nodes4': 15, 'eic-nodes2': 46}
-        for profile, total in [('daily', 634), ('full', 904), ('smoke', 16)]:
+        for profile, total, shards in [('daily', 820, 18), ('full', 904, 21), ('smoke', 16, 16)]:
             with self.subTest(profile=profile):
                 groups = matrix(profile)['include']
                 self.assertEqual(sum(g['count'] for g in groups), total)
+                self.assertEqual(len(groups), shards)
                 for plan, count in counts.items():
                     selection = [g for g in groups if g['plan'] == plan]
                     indices = [i for g in selection for i in range(g['start'], g['end'])]
@@ -53,7 +54,7 @@ class TestDaily(unittest.TestCase):
                         self.assertIn(indices[0], range(count))
                         if plan.startswith('shm-v2-'):
                             self.assertEqual(load(plan)['cases'][indices[0]]['script'], 'test_ep.py')
-                    elif profile == 'daily' and (plan.endswith('nodes8') or 'multi2rack' in plan):
+                    elif profile == 'daily' and 'multi2rack' in plan:
                         self.assertEqual(indices, [])
                     else:
                         self.assertEqual(indices, list(range(count)))
@@ -65,6 +66,8 @@ class TestDaily(unittest.TestCase):
                         else:
                             self.assertEqual(group['rack_count'], '')
                             self.assertEqual(group['rack_policy'], '' if plan.startswith('eic-') else 'same')
+                        if plan.endswith('nodes8'):
+                            self.assertEqual((group['platform'], group['nodes'], group['cards']), ('m890p', 8, 8))
 
     def test_shm_export_uses_public_platform_names(self):
         legacy = 'test_ppu_inter_SHM_SOURCEBOARD1_experts128_ranks64_nodes8_tokens4K'

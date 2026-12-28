@@ -112,7 +112,7 @@ def matrix(profile):
             raise ValueError('mixed source revisions')
         revision = src
         nodes, platform = data['nodes'], data['platform']
-        if profile == 'daily' and (nodes > 4 or 'multi2rack' in plan):
+        if profile == 'daily' and (nodes > 8 or 'multi2rack' in plan):
             continue
         count = len(data['cases'])
         if profile == 'smoke':
