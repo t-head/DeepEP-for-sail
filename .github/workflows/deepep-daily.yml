@@ -712,6 +712,7 @@ jobs:
             privileged: true
             host_network: true
             dns_policy: ClusterFirstWithHostNet
+            ${{ matrix.platform == 'oam810e_eic' && 'hugepages_1gi: 8Gi' || '' }}
           host_volumes: >-
             /dev/infiniband:/dev/infiniband,
             /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:rw

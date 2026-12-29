@@ -69,15 +69,17 @@ class TestDaily(unittest.TestCase):
                         if plan.endswith('nodes8'):
                             self.assertEqual((group['platform'], group['nodes'], group['cards']), ('m890p', 8, 8))
 
-    def test_daily_selection_can_target_eic_only(self):
-        rows = matrix('daily', test_platform='oam810e_eic')
-        self.assertEqual(rows['include'], [g for g in matrix('daily')['include'] if g['platform'] == 'oam810e_eic'])
-        args = ('daily', '123', 'a' * 40, 'b' * 64, json.dumps(rows))
-        value = selection(*args, test_platform='oam810e_eic')
-        self.assertEqual(value['profile'], 'daily')
-        self.assertEqual([(g['id'], g['case_count']) for g in value['groups']], [('eic-nodes2-01', 46)])
-        with self.assertRaisesRegex(ValueError, 'prepared matrix'):
-            selection(*args)
+    def test_daily_and_full_selection_can_target_eic_only(self):
+        for profile in ('daily', 'full'):
+            with self.subTest(profile=profile):
+                rows = matrix(profile, test_platform='oam810e_eic')
+                self.assertEqual(rows['include'], [g for g in matrix(profile)['include'] if g['platform'] == 'oam810e_eic'])
+                args = (profile, '123', 'a' * 40, 'b' * 64, json.dumps(rows))
+                value = selection(*args, test_platform='oam810e_eic')
+                self.assertEqual(value['profile'], profile)
+                self.assertEqual([(g['id'], g['case_count']) for g in value['groups']], [('eic-nodes2-01', 46)])
+                with self.assertRaisesRegex(ValueError, 'prepared matrix'):
+                    selection(*args)
 
     def test_shm_export_uses_public_platform_names(self):
         legacy = 'test_ppu_inter_SHM_SOURCEBOARD1_experts128_ranks64_nodes8_tokens4K'

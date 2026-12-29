@@ -15,6 +15,8 @@ M890P CX8 same-rack tests through 8 nodes and the 2-node 810E EIC plan.
 GitHub runs scheduled workflows from the default branch.
 Manually run **DeepEP Daily** with
 `profile` set to `daily`, `full`, or `smoke` (one source case per CSV plan, 16 total).
+Select `platform: oam810e_eic` to validate only 810E EIC; the default `all`
+keeps the normal coverage.
 Before the workflow is on the default branch, pushes touching Daily files on
 `ci/deepep-daily-nightly-sanitized` or a `ci/deepep-daily-*` branch run `smoke`. To explicitly
 validate `full` before the workflow is dispatchable on `main`, push a Daily
@@ -60,8 +62,10 @@ python3 -B -m unittest discover -s .github/xtest/daily -p 'test_*.py'
 Shards contain up to 64 cases. In-rack SHM shards use `same`; only the three
 4-node `multi2rack` plans are selected, with `spread` and `rack_count: 2`, in
 `full` and `smoke`. Every V2/V2 SM smoke shard runs `test_ep.py` to exercise
-`v2.ep.*` metrics end to end through NAS write and read-back. 810E EIC shards stay in the same ICN segment. `cluster-run` installs the tested
-wheel on every worker. The master launches each case on every node with the
+`v2.ep.*` metrics end to end through NAS write and read-back. 810E EIC shards
+stay in the same ICN segment. For all profiles, each EIC worker explicitly
+requests and limits `hugepages-1Gi` to `8Gi` via `cluster-run`; M890P workers
+are unchanged. `cluster-run` installs the tested wheel on every worker. The master launches each case on every node with the
 scheduler-assigned node rank and waits for all ranks before launching the next
 case. The test uses the worker image's RDMA stack, not the internal suite's
 optional RDMA package upgrade.
