@@ -694,7 +694,7 @@ jobs:
           test -s "$root/cache/case-groups/$GROUPS_SHA256/selection.json"
 
       - name: Run hardware shard
-        uses: t-head/ci-infra/cluster-run@main
+        uses: xiaoxiao-Shawn/ci-infra/cluster-run@6e96bdd7129cde70fbb8a35c439acbee7ab74a4b
         with:
           image: ${{ env.IMAGE }}
           launch_mode: master
@@ -721,6 +721,14 @@ jobs:
             root="/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}"
             bash "$SOURCE_DIR/DeepEP/.github/xtest/daily/check_nas_mount.sh" worker "$root"
             test -s "$root/cache/case-groups/$GROUPS_SHA256/selection.json"
+            if [ '${{ matrix.platform }}' = oam810e_eic ]; then
+              # Validation-only: inspect the worker cgroup without modifying it.
+              for counter in /sys/fs/cgroup/hugetlb.1GB.max /sys/fs/cgroup/hugetlb/hugetlb.1GB.limit_in_bytes; do
+                if [ -r "$counter" ]; then
+                  printf 'EIC worker rank %s hugepage cgroup %s=%s\n' "$RANK" "$counter" "$(cat "$counter")"
+                fi
+              done
+            fi
             source "$SOURCE_DIR/DeepEP/.github/xtest/daily/setup_worker.sh" install
           command: |
             set -euo pipefail
