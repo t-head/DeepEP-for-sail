@@ -1,0 +1,27 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "d176982717ba90786a8a8fa5fa810dc5042ca1b3",
+    "input_fingerprint": "cfe0967f9ada782693b3959c5e01e4cf69487adfb7eec985e54dc9c8d6792756",
+    "omitted_patches": [],
+    "pr_number": 62,
+    "proposal": {
+      "additional_modules": [
+        "v1-internode",
+        "v1-intranode"
+      ],
+      "modules": [
+        "v1-direct-ll",
+        "v1-low-latency"
+      ],
+      "reason": "Primary is v1-direct-ll because the direct-dispatch contract is moved to JIT: csrc/kernels/legacy/internode_ll_jit.hpp adds LegacyDispatchDirectLLRuntime and csrc/kernels/legacy/internode_ll_jit_host.cpp adds dispatch_direct_jit/dispatch_direct, while csrc/kernels/legacy/internode_ll_direct.cu is renamed into deep_ep/include/deep_ep/legacy/impls/internode_ll_direct.cuh for JIT inclusion. Secondary is v1-low-latency because LL AOT dispatch/combine paths are removed (deletions of internode_ll_dispatch_aot*.{cu,cuh}, internode_ll_combine_aot*.{cu,cuh}) and LL dispatch/combine now always route through JIT in internode_ll_jit_host.cpp. Additional v1-internode: internode_aot.cu is deleted and internode_jit_host.cpp removes AOT/JIT switching so dispatch/combine/layout/notify/cached_notify are JIT-only. Additional v1-intranode: intranode_aot.cu is deleted and intranode_jit_host.cpp similarly removes AOT fallback for dispatch/combine/barrier/notify helpers."
+    },
+    "run_number": 216
+  },
+  "pending_run_id": 52537522186,
+  "reviewers": {
+    "v1-direct-ll": 340521072,
+    "v1-low-latency": 341355176
+  }
+}
