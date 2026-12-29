@@ -2,8 +2,6 @@
 // This file is compiled by the host compiler (not HGCC device compilation)
 // to avoid conflicts between ATen/PyTorch headers and sailSHMEM device headers.
 
-#include <cctype>
-#include <cstdlib>
 #include <string>
 
 #include "hgtx3.hpp"
@@ -137,58 +135,6 @@ void combine_jit(hggcDataType_t type,
     }
 }
 
-// ============================================================================
-// Top-level dispatcher: route between AOT and JIT implementations.
-// AOT counterparts (dispatch_aot / combine_aot) live in intranode.cu and
-// are linked into the same .so when enabled. JIT is the default;
-// DEEPEP_USE_JIT=0 selects AOT when the build includes it.
-// ============================================================================
-
-#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-// Forward declarations for the AOT host launchers compiled into the same .so
-// from intranode.cu. They are present whenever DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-// is NOT defined at build time.
-void dispatch_aot(void* recv_x, void* recv_x_scales, int* recv_src_idx, int64_t* recv_topk_idx, float* recv_topk_weights, int* recv_channel_offset,
-              int* send_head, const void* x, const void* x_scales, const int64_t* topk_idx, const float* topk_weights,
-              const bool* is_token_in_rank, const int* channel_prefix_matrix,
-              int num_tokens, int num_worst_tokens, int hidden_int4, int num_topk, int num_experts, int num_scales,
-              int scale_token_stride, int scale_hidden_stride,
-              void** buffer_ptrs, int rank, int num_ranks,
-              hggcStream_t stream, int num_sms, int num_max_send_tokens, int num_recv_buffer_tokens, uint64_t timeout_cycles,
-              uint8_t scale_layout, int recv_scale_token_stride, int recv_scale_hidden_stride);
-
-void combine_aot(hggcDataType_t type,
-             void* recv_x, float* recv_topk_weights,
-             const void* x, const float* topk_weights,
-             const void* bias_0, const void* bias_1,
-             const int* src_idx, const int* rank_prefix_matrix, const int* channel_prefix_matrix,
-             int* send_head, int num_tokens, int num_recv_tokens, int hidden, int num_topk,
-             void** buffer_ptrs, int rank, int num_ranks,
-             hggcStream_t stream, int num_sms,
-             int num_max_send_tokens, int num_recv_buffer_tokens, uint64_t timeout_cycles);
-#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-
-// Defaults to JIT when DEEPEP_USE_JIT is unset or empty.
-// The result is cached on first call; toggling the env var at runtime has no effect.
-// When DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE is defined at build time,
-// the AOT host launchers for dispatch/combine are not linked, so we must always
-// take the JIT path regardless of the env var.
-static bool legacy_intranode_use_jit() {
-#ifdef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-    return true;
-#else
-    static const bool cached = []() {
-        const char* v = std::getenv("DEEPEP_USE_JIT");
-        if (v == nullptr || v[0] == '\0') return true;
-        // Accept "1", "true", "yes", "on" (case-insensitive); anything else (incl. "0") is false.
-        std::string s(v);
-        for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return s == "1" || s == "true" || s == "yes" || s == "on";
-    }();
-    return cached;
-#endif
-}
-
 void dispatch(void* recv_x, void* recv_x_scales, int* recv_src_idx, int64_t* recv_topk_idx, float* recv_topk_weights, int* recv_channel_offset,
               int* send_head, const void* x, const void* x_scales, const int64_t* topk_idx, const float* topk_weights,
               const bool* is_token_in_rank, const int* channel_prefix_matrix,
@@ -197,28 +143,14 @@ void dispatch(void* recv_x, void* recv_x_scales, int* recv_src_idx, int64_t* rec
               void** buffer_ptrs, int rank, int num_ranks,
               hggcStream_t stream, int num_sms, int num_max_send_tokens, int num_recv_buffer_tokens, uint64_t timeout_cycles,
               uint8_t scale_layout, int recv_scale_token_stride, int recv_scale_hidden_stride) {
-    if (legacy_intranode_use_jit()) {
-        dispatch_jit(recv_x, recv_x_scales, recv_src_idx, recv_topk_idx, recv_topk_weights, recv_channel_offset,
-                     send_head, x, x_scales, topk_idx, topk_weights,
-                     is_token_in_rank, channel_prefix_matrix,
-                     num_tokens, num_worst_tokens, hidden_int4, num_topk, num_experts, num_scales,
-                     scale_token_stride, scale_hidden_stride,
-                     buffer_ptrs, rank, num_ranks,
-                     stream, num_sms, num_max_send_tokens, num_recv_buffer_tokens, timeout_cycles,
-                     scale_layout, recv_scale_token_stride, recv_scale_hidden_stride);
-    }
-#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-    else {
-        dispatch_aot(recv_x, recv_x_scales, recv_src_idx, recv_topk_idx, recv_topk_weights, recv_channel_offset,
-                     send_head, x, x_scales, topk_idx, topk_weights,
-                     is_token_in_rank, channel_prefix_matrix,
-                     num_tokens, num_worst_tokens, hidden_int4, num_topk, num_experts, num_scales,
-                     scale_token_stride, scale_hidden_stride,
-                     buffer_ptrs, rank, num_ranks,
-                     stream, num_sms, num_max_send_tokens, num_recv_buffer_tokens, timeout_cycles,
-                     scale_layout, recv_scale_token_stride, recv_scale_hidden_stride);
-    }
-#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
+    dispatch_jit(recv_x, recv_x_scales, recv_src_idx, recv_topk_idx, recv_topk_weights, recv_channel_offset,
+                 send_head, x, x_scales, topk_idx, topk_weights,
+                 is_token_in_rank, channel_prefix_matrix,
+                 num_tokens, num_worst_tokens, hidden_int4, num_topk, num_experts, num_scales,
+                 scale_token_stride, scale_hidden_stride,
+                 buffer_ptrs, rank, num_ranks,
+                 stream, num_sms, num_max_send_tokens, num_recv_buffer_tokens, timeout_cycles,
+                 scale_layout, recv_scale_token_stride, recv_scale_hidden_stride);
 }
 
 void combine(hggcDataType_t type,
@@ -230,26 +162,13 @@ void combine(hggcDataType_t type,
              void** buffer_ptrs, int rank, int num_ranks,
              hggcStream_t stream, int num_sms,
              int num_max_send_tokens, int num_recv_buffer_tokens, uint64_t timeout_cycles) {
-    if (legacy_intranode_use_jit()) {
-        combine_jit(type, recv_x, recv_topk_weights,
-                    x, topk_weights, bias_0, bias_1,
-                    src_idx, rank_prefix_matrix, channel_prefix_matrix,
-                    send_head, num_tokens, num_recv_tokens, hidden, num_topk,
-                    buffer_ptrs, rank, num_ranks,
-                    stream, num_sms,
-                    num_max_send_tokens, num_recv_buffer_tokens, timeout_cycles);
-    }
-#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
-    else {
-        combine_aot(type, recv_x, recv_topk_weights,
-                    x, topk_weights, bias_0, bias_1,
-                    src_idx, rank_prefix_matrix, channel_prefix_matrix,
-                    send_head, num_tokens, num_recv_tokens, hidden, num_topk,
-                    buffer_ptrs, rank, num_ranks,
-                    stream, num_sms,
-                    num_max_send_tokens, num_recv_buffer_tokens, timeout_cycles);
-    }
-#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
+    combine_jit(type, recv_x, recv_topk_weights,
+                x, topk_weights, bias_0, bias_1,
+                src_idx, rank_prefix_matrix, channel_prefix_matrix,
+                send_head, num_tokens, num_recv_tokens, hidden, num_topk,
+                buffer_ptrs, rank, num_ranks,
+                stream, num_sms,
+                num_max_send_tokens, num_recv_buffer_tokens, timeout_cycles);
 }
 
 // ============================================================================
@@ -367,34 +286,9 @@ void cached_notify_combine_jit(void** buffer_ptrs, int* send_head, int num_chann
     LegacyCachedNotifyCombineRuntime::launch(runtime, args);
 }
 
-// ============================================================================
-// Top-level helper dispatchers: route to _aot (linked from intranode.cu) or _jit.
-// AOT host launchers in intranode.cu are renamed *_aot; forward-declared here.
-// ============================================================================
-
-void barrier_aot(int** barrier_signal_ptrs, int rank, int num_ranks,
-                 hggcStream_t stream, uint64_t timeout_cycles);
-void notify_dispatch_aot(const int* num_tokens_per_rank, int* moe_recv_counter_mapped, int num_ranks,
-                         const int* num_tokens_per_expert, int* moe_recv_expert_counter_mapped, int num_experts,
-                         int num_tokens, const bool* is_token_in_rank, int* channel_prefix_matrix,
-                         int* rank_prefix_matrix_copy, int num_memset_int, int expert_alignment,
-                         void** buffer_ptrs, int** barrier_signal_ptrs, int rank,
-                         hggcStream_t stream, int num_channels, uint64_t timeout_cycles);
-void cached_notify_dispatch_aot(const int* rank_prefix_matrix, int num_memset_int,
-                                void** buffer_ptrs, int** barrier_signal_ptrs,
-                                int rank, int num_ranks, hggcStream_t stream, uint64_t timeout_cycles);
-void cached_notify_combine_aot(void** buffer_ptrs, int* send_head, int num_channels,
-                               int num_recv_tokens, int num_memset_int,
-                               int** barrier_signal_ptrs, int rank, int num_ranks,
-                               hggcStream_t stream, uint64_t timeout_cycles);
-
 void barrier(int** barrier_signal_ptrs, int rank, int num_ranks,
              hggcStream_t stream, uint64_t timeout_cycles) {
-    if (legacy_intranode_use_jit()) {
-        barrier_jit(barrier_signal_ptrs, rank, num_ranks, stream, timeout_cycles);
-    } else {
-        barrier_aot(barrier_signal_ptrs, rank, num_ranks, stream, timeout_cycles);
-    }
+    barrier_jit(barrier_signal_ptrs, rank, num_ranks, stream, timeout_cycles);
 }
 
 void notify_dispatch(const int* num_tokens_per_rank, int* moe_recv_counter_mapped, int num_ranks,
@@ -403,52 +297,30 @@ void notify_dispatch(const int* num_tokens_per_rank, int* moe_recv_counter_mappe
                      int* rank_prefix_matrix_copy, int num_memset_int, int expert_alignment,
                      void** buffer_ptrs, int** barrier_signal_ptrs, int rank,
                      hggcStream_t stream, int num_channels, uint64_t timeout_cycles) {
-    if (legacy_intranode_use_jit()) {
-        notify_dispatch_jit(num_tokens_per_rank, moe_recv_counter_mapped, num_ranks,
-                            num_tokens_per_expert, moe_recv_expert_counter_mapped, num_experts,
-                            num_tokens, is_token_in_rank, channel_prefix_matrix,
-                            rank_prefix_matrix_copy, num_memset_int, expert_alignment,
-                            buffer_ptrs, barrier_signal_ptrs, rank,
-                            stream, num_channels, timeout_cycles);
-    } else {
-        notify_dispatch_aot(num_tokens_per_rank, moe_recv_counter_mapped, num_ranks,
-                            num_tokens_per_expert, moe_recv_expert_counter_mapped, num_experts,
-                            num_tokens, is_token_in_rank, channel_prefix_matrix,
-                            rank_prefix_matrix_copy, num_memset_int, expert_alignment,
-                            buffer_ptrs, barrier_signal_ptrs, rank,
-                            stream, num_channels, timeout_cycles);
-    }
+    notify_dispatch_jit(num_tokens_per_rank, moe_recv_counter_mapped, num_ranks,
+                        num_tokens_per_expert, moe_recv_expert_counter_mapped, num_experts,
+                        num_tokens, is_token_in_rank, channel_prefix_matrix,
+                        rank_prefix_matrix_copy, num_memset_int, expert_alignment,
+                        buffer_ptrs, barrier_signal_ptrs, rank,
+                        stream, num_channels, timeout_cycles);
 }
 
 void cached_notify_dispatch(const int* rank_prefix_matrix, int num_memset_int,
                             void** buffer_ptrs, int** barrier_signal_ptrs,
                             int rank, int num_ranks, hggcStream_t stream, uint64_t timeout_cycles) {
-    if (legacy_intranode_use_jit()) {
-        cached_notify_dispatch_jit(rank_prefix_matrix, num_memset_int,
-                                   buffer_ptrs, barrier_signal_ptrs,
-                                   rank, num_ranks, stream, timeout_cycles);
-    } else {
-        cached_notify_dispatch_aot(rank_prefix_matrix, num_memset_int,
-                                   buffer_ptrs, barrier_signal_ptrs,
-                                   rank, num_ranks, stream, timeout_cycles);
-    }
+    cached_notify_dispatch_jit(rank_prefix_matrix, num_memset_int,
+                               buffer_ptrs, barrier_signal_ptrs,
+                               rank, num_ranks, stream, timeout_cycles);
 }
 
 void cached_notify_combine(void** buffer_ptrs, int* send_head, int num_channels,
                            int num_recv_tokens, int num_memset_int,
                            int** barrier_signal_ptrs, int rank, int num_ranks,
                            hggcStream_t stream, uint64_t timeout_cycles) {
-    if (legacy_intranode_use_jit()) {
-        cached_notify_combine_jit(buffer_ptrs, send_head, num_channels,
-                                  num_recv_tokens, num_memset_int,
-                                  barrier_signal_ptrs, rank, num_ranks,
-                                  stream, timeout_cycles);
-    } else {
-        cached_notify_combine_aot(buffer_ptrs, send_head, num_channels,
-                                  num_recv_tokens, num_memset_int,
-                                  barrier_signal_ptrs, rank, num_ranks,
-                                  stream, timeout_cycles);
-    }
+    cached_notify_combine_jit(buffer_ptrs, send_head, num_channels,
+                              num_recv_tokens, num_memset_int,
+                              barrier_signal_ptrs, rank, num_ranks,
+                              stream, timeout_cycles);
 }
 
 } // namespace intranode
