@@ -1,0 +1,29 @@
+{
+  "classification": {
+    "author_id": 340404662,
+    "base_ref": "main",
+    "head_sha": "f64251673d14194d5af84f9253dc4fdc33e91508",
+    "input_fingerprint": "1cd783239dbe3013bac74bd3af932ee8f3dddeefedac7db7351ee71975581ee8",
+    "omitted_patches": [],
+    "pr_number": 61,
+    "proposal": {
+      "additional_modules": [
+        "v1-internode",
+        "v1-intranode",
+        "v2-runtime",
+        "other"
+      ],
+      "modules": [
+        "v1-direct-ll",
+        "v1-low-latency"
+      ],
+      "reason": "Primary priority: **v1-direct-ll**. Evidence shows direct-path logic was reworked around JIT/runtime plumbing (`LegacyDispatchDirectLLRuntime`, `dispatch_direct_jit`, `internode_ll_jit_host.cpp`) and direct MXFP4 receive-scale layout/config updates (`internode_ll_direct.cuh`, `config.hpp`, `buffer.hpp`), indicating the largest behavioral shift. Secondary: **v1-low-latency** with LL dispatch/combine kernel and launch-contract changes (`internode_ll_dispatch.cuh`, `internode_ll_combine.cuh`, `trcp.cuh`, thread-budget tweaks in `configs.cuh`) plus LL AOT entrypoint removal. Additional impact: **v1-internode** (JIT-forced normal path, AOT TU removed), **v1-intranode** (JIT-only plus TRCP queue/tail semantics), **v2-runtime** (compiler arch map adds PPU1.7), and **other** (build/packaging/tooling/docs updates incl. `cudafy.py`, tests, README). Uncertainty: inferred from file-level diffs/naming; runtime/perf impact not directly validated here."
+    },
+    "run_number": 213
+  },
+  "pending_run_id": 52529392343,
+  "reviewers": {
+    "v1-direct-ll": 341354203,
+    "v1-low-latency": 335730053
+  }
+}
