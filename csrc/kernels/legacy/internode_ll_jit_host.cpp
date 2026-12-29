@@ -326,6 +326,126 @@ void combine_jit(void* combined_x,
     }
 }
 
+static const char* direct_quant_type_name(bool use_fp8, bool use_int8, bool use_mxfp4,
+                                          bool mxfp4_scale_row_major, int quant_size, int hidden) {
+    if (use_fp8)
+        return (quant_size == hidden) ? "QuantType::FP8_PERTOKEN" : "QuantType::FP8_BLOCK128";
+    if (use_int8)
+        return (quant_size == hidden) ? "QuantType::INT8_PERTOKEN" : "QuantType::INT8_BLOCK128";
+    if (use_mxfp4)
+        return mxfp4_scale_row_major ? "QuantType::MXFP4_BLOCK32_ROW" : "QuantType::MXFP4_BLOCK32_COL";
+    return "QuantType::BF16";
+}
+
+void dispatch_direct_jit(void* packed_recv_x, void* packed_recv_x_scales,
+                         int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
+                         int* packed_recv_count,
+                         int* cumulative_local_expert_recv_stats,
+                         int64_t* dispatch_wait_recv_cost_stats,
+                         int64_t* rdma_recv_count, int* rdma_recv_begin,
+                         int* rdma_packed_recv_count, float* rdma_packed_recv_x_scales,
+                         void* staging_buffer,
+                         const void* x, const int64_t* topk_idx,
+                         int64_t* next_clean, int num_next_clean_count,
+                         int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                         int num_topk, int num_experts, int rank, int num_ranks,
+                         bool use_fp8, bool round_scale, bool use_ue8m0, bool use_int8, bool use_mxfp4,
+                         bool mxfp4_scale_row_major, int quant_size,
+                         void* workspace, int num_device_sms, hggcStream_t stream,
+                         int phases, uintptr_t* profiler_info) {
+    auto& env = getKernelEnvCache();
+    if (!env.disable_hgtx) {
+        std::string profiler_name = "[deepep]t:" + std::to_string(num_tokens) + " k:" + std::to_string(num_topk) +
+        " e:" + std::to_string(num_experts) + " h:" + std::to_string(hidden) + " r:" + std::to_string(rank) +
+        " w:" + std::to_string(num_ranks) + " q:" + std::to_string(quant_size) + " p:" + std::to_string(phases);
+        hgtxRangePushA(profiler_name.c_str());
+    }
+
+    constexpr int kNumMaxWarps = 32;
+    // Half warps: double effective SMs when warp groups exceed barrier limit (16).
+    int maxWarps = kNumMaxWarps;
+    int eff_sms = num_device_sms;
+    if (ceil_div(num_experts, num_device_sms) > 16) {
+        maxWarps /= 2;
+        eff_sms *= 2;
+    }
+
+    const int num_warp_groups = ceil_div(num_experts, eff_sms);
+    EP_HOST_ASSERT(num_warp_groups > 0 and num_warp_groups <= 16);
+
+    // Auto-enable all_warps_send when send budget < num_topk.
+    const bool all_warps_send = env.all_warps_send
+                                or (maxWarps - num_warp_groups) < num_topk;
+    const int send_slack = all_warps_send ? maxWarps : (maxWarps - num_warp_groups);
+    EP_HOST_ASSERT(send_slack >= num_topk);
+
+    const int tokens_per_wave = send_slack / num_topk;
+    const int num_send_warps  = tokens_per_wave * num_topk;
+    const int num_warps = all_warps_send ? num_send_warps : (num_warp_groups + num_send_warps);
+
+    const int num_warps_per_group = num_warps / num_warp_groups;
+    EP_HOST_ASSERT(num_warps_per_group >= 1);
+
+    const auto num_sms = ceil_div(num_experts, num_warp_groups);
+
+    // 3 * num_experts ints: [counter | finish_counter (reserved) | begin_cache (begin+1)].
+    auto atomic_counter_per_expert        = static_cast<int*>(workspace);
+    auto atomic_finish_counter_per_expert = atomic_counter_per_expert + num_experts;
+    auto begin_cache_per_expert           = atomic_finish_counter_per_expert + num_experts;
+    EP_HOST_ASSERT(num_experts * sizeof(int) * 3 <= NUM_WORKSPACE_BYTES);
+    EP_HOST_ASSERT(quant_size == 32 or quant_size == 128 or quant_size == hidden);
+    // Keep the supported hidden sizes of the original Direct Dispatch launcher.
+    EP_HOST_ASSERT(hidden == 2048 or hidden == 2560 or hidden == 3072 or hidden == 3584 or
+                   hidden == 4096 or hidden == 5120 or hidden == 6144 or hidden == 7168 or hidden == 8192);
+    (void)use_ue8m0;
+
+    LegacyDispatchDirectLLRuntime::Args args = {
+        .quant_type = direct_quant_type_name(use_fp8, use_int8, use_mxfp4, mxfp4_scale_row_major, quant_size, hidden),
+        .hidden = hidden,
+        .enable_profiler = env.enable_profiler,
+        .packed_recv_x = packed_recv_x,
+        .packed_recv_x_scales = packed_recv_x_scales,
+        .packed_recv_src_info = packed_recv_src_info,
+        .packed_recv_layout_range = packed_recv_layout_range,
+        .packed_recv_count = packed_recv_count,
+        .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats,
+        .dispatch_wait_recv_cost_stats = dispatch_wait_recv_cost_stats,
+        .rdma_recv_count = rdma_recv_count,
+        .rdma_recv_begin = rdma_recv_begin,
+        .rdma_packed_recv_count = rdma_packed_recv_count,
+        .rdma_packed_recv_x_scales = rdma_packed_recv_x_scales,
+        .staging_buffer = staging_buffer,
+        .x = x,
+        .topk_idx = topk_idx,
+        .atomic_counter_per_expert = atomic_counter_per_expert,
+        .atomic_finish_counter_per_expert = atomic_finish_counter_per_expert,
+        .begin_cache_per_expert = begin_cache_per_expert,
+        .next_clean = next_clean,
+        .num_next_clean_count = num_next_clean_count,
+        .num_tokens = num_tokens,
+        .num_max_dispatch_tokens_per_rank = num_max_dispatch_tokens_per_rank,
+        .num_topk = num_topk,
+        .num_experts = num_experts,
+        .rank = rank,
+        .num_ranks = num_ranks,
+        .num_warp_groups = num_warp_groups,
+        .round_scale = round_scale,
+        .all_warps_send = all_warps_send,
+        .phases = phases,
+        .profiler_info = profiler_info,
+        .stream = stream,
+        .launch_args = jit::LaunchArgs(num_sms, num_warps * 32, 0, 1, true)
+    };
+
+    const auto code = LegacyDispatchDirectLLRuntime::generate(args);
+    const auto runtime = jit::compiler->build("legacy_dispatch_direct_ll", code, /*init_sailshmem=*/(kCompiledBackendKind == LEGACY_BACKEND_SAILSHMEM));
+    LegacyDispatchDirectLLRuntime::launch(runtime, args);
+
+    if (!env.disable_hgtx) {
+        hgtxRangePop();
+    }
+}
+
 // ============================================================================
 // Top-level dispatcher: route between AOT and JIT implementations.
 // AOT counterparts (dispatch_aot / combine_aot) live in internode_ll.cu and
@@ -364,6 +484,23 @@ void combine_aot(void* combined_x,
                  void* workspace, int num_device_sms, int num_sms, hggcStream_t stream,
                  int phases, bool zero_copy, bool use_fp8, bool round_scale, bool use_int8,
                  int quant_size, int device_capability, uintptr_t* profiler_info, int icn_use);
+
+void dispatch_direct_aot(void* packed_recv_x, void* packed_recv_x_scales,
+                         int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
+                         int* packed_recv_count,
+                         int* cumulative_local_expert_recv_stats,
+                         int64_t* dispatch_wait_recv_cost_stats,
+                         int64_t* rdma_recv_count, int* rdma_recv_begin,
+                         int* rdma_packed_recv_count, float* rdma_packed_recv_x_scales,
+                         void* staging_buffer,
+                         const void* x, const int64_t* topk_idx,
+                         int64_t* next_clean, int num_next_clean_count,
+                         int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                         int num_topk, int num_experts, int rank, int num_ranks,
+                         bool use_fp8, bool round_scale, bool use_ue8m0, bool use_int8, bool use_mxfp4,
+                         bool mxfp4_scale_row_major, int quant_size,
+                         void* workspace, int num_device_sms, hggcStream_t stream,
+                         int phases, uintptr_t* profiler_info);
 #endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
 
 // Defaults to JIT when DEEPEP_USE_JIT is unset or empty.
@@ -467,6 +604,52 @@ void combine(void* combined_x,
                     workspace, num_device_sms, num_sms, stream,
                     phases, zero_copy, use_fp8, round_scale, use_int8,
                     quant_size, device_capability, profiler_info, icn_use);
+    }
+#endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
+}
+
+void dispatch_direct(void* packed_recv_x, void* packed_recv_x_scales,
+                     int64_t* packed_recv_src_info, int64_t* packed_recv_layout_range,
+                     int* packed_recv_count,
+                     int* cumulative_local_expert_recv_stats,
+                     int64_t* dispatch_wait_recv_cost_stats,
+                     int64_t* rdma_recv_count, int* rdma_recv_begin,
+                     int* rdma_packed_recv_count, float* rdma_packed_recv_x_scales,
+                     void* staging_buffer,
+                     const void* x, const int64_t* topk_idx,
+                     int64_t* next_clean, int num_next_clean_count,
+                     int num_tokens, int hidden, int num_max_dispatch_tokens_per_rank,
+                     int num_topk, int num_experts, int rank, int num_ranks,
+                     bool use_fp8, bool round_scale, bool use_ue8m0, bool use_int8, bool use_mxfp4,
+                     bool mxfp4_scale_row_major, int quant_size,
+                     void* workspace, int num_device_sms, hggcStream_t stream,
+                     int phases, uintptr_t* profiler_info) {
+    if (legacy_ll_use_jit()) {
+        dispatch_direct_jit(packed_recv_x, packed_recv_x_scales,
+                            packed_recv_src_info, packed_recv_layout_range, packed_recv_count,
+                            cumulative_local_expert_recv_stats, dispatch_wait_recv_cost_stats,
+                            rdma_recv_count, rdma_recv_begin,
+                            rdma_packed_recv_count, rdma_packed_recv_x_scales,
+                            staging_buffer, x, topk_idx, next_clean, num_next_clean_count,
+                            num_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                            num_topk, num_experts, rank, num_ranks,
+                            use_fp8, round_scale, use_ue8m0, use_int8, use_mxfp4,
+                            mxfp4_scale_row_major, quant_size,
+                            workspace, num_device_sms, stream, phases, profiler_info);
+    }
+#ifndef DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
+    else {
+        dispatch_direct_aot(packed_recv_x, packed_recv_x_scales,
+                            packed_recv_src_info, packed_recv_layout_range, packed_recv_count,
+                            cumulative_local_expert_recv_stats, dispatch_wait_recv_cost_stats,
+                            rdma_recv_count, rdma_recv_begin,
+                            rdma_packed_recv_count, rdma_packed_recv_x_scales,
+                            staging_buffer, x, topk_idx, next_clean, num_next_clean_count,
+                            num_tokens, hidden, num_max_dispatch_tokens_per_rank,
+                            num_topk, num_experts, rank, num_ranks,
+                            use_fp8, round_scale, use_ue8m0, use_int8, use_mxfp4,
+                            mxfp4_scale_row_major, quant_size,
+                            workspace, num_device_sms, stream, phases, profiler_info);
     }
 #endif // DEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE
 }

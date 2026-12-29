@@ -213,7 +213,7 @@ if __name__ == '__main__':
 
     sources = ['csrc/python_api.cpp',
                'csrc/kernels/legacy/intranode_aot.cu', 'csrc/kernels/legacy/internode_aot.cu',
-               'csrc/kernels/legacy/internode_ll_aot.cu', 'csrc/kernels/legacy/internode_ll_direct.cu',
+               'csrc/kernels/legacy/internode_ll_aot.cu', 'csrc/kernels/legacy/internode_ll_direct_aot.cu',
                # The internode_ll dispatch and per-num_topk combine template
                # families live in their own translation units so ninja compiles
                # them concurrently. Instantiated from a single .cu they serialize
