@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: Daily (through 4 nodes), full (including 8 nodes), or smoke (one case per CSV plan)
+        description: Daily (includes same-rack 8-node tests), full (adds cross-rack tests), or smoke (one case per CSV plan)
         required: true
         type: choice
         options: [smoke, daily, full]

@@ -118,7 +118,7 @@ def matrix(profile, *, test_platform='all'):
         nodes, platform = data['nodes'], data['platform']
         if test_platform != 'all' and platform != test_platform:
             continue
-        if profile == 'daily' and (nodes > 4 or 'multi2rack' in plan):
+        if profile == 'daily' and (nodes > 8 or 'multi2rack' in plan):
             continue
         count = len(data['cases'])
         if profile == 'smoke':

@@ -8,9 +8,11 @@ Daily installs the same SHA-256-pinned HPN SDK 2.1.3 inside the build and
 wheel verification containers and on each hardware worker before testing.
 The base image, PPU SDK, and checkin workflow are unchanged.
 
-At 19:00 Beijing time (11:00 UTC), the workflow runs `daily` (634 cases)
-Monday through Friday and `full` (904 cases) on Saturday. Sunday has no
-scheduled run. GitHub runs scheduled workflows from the default branch.
+At 19:00 Beijing time (11:00 UTC), the workflow runs `daily` (820 cases)
+Monday through Friday and `full` (904 cases) on Saturday. `daily` includes
+M890P CX8 same-rack tests through 8 nodes and the 2-node 810E EIC plan.
+`full` adds the three 4-node cross-rack plans. Sunday has no scheduled run.
+GitHub runs scheduled workflows from the default branch.
 Manually run **DeepEP Daily** with
 `profile` set to `daily`, `full`, or `smoke` (one source case per CSV plan, 16 total).
 Before the workflow is on the default branch, pushes touching Daily files on
