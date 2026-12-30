@@ -256,6 +256,10 @@ public:
 
     std::shared_ptr<KernelRuntime> build(const std::string& name, const std::string& code,
                                          bool init_sailshmem = false, bool skip_rdc = false) const {
+        // Print the final source, including any per-communicator defines, even on cache hits.
+        if (get_env<int>("EP_JIT_DEBUG", 0))
+            printf("Generated kernel code:\n%s\n", code.c_str());
+
         // Compose the effective flag list per call:
         //   base `flags`  — always applied (include paths, arch, common defines)
         //   `rdc_flags`   — appended only when the caller needs device-linked NVSHMEM

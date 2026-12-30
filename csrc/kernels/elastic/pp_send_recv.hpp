@@ -10,6 +10,7 @@
 #include "../../jit/compiler.hpp"
 #include "../../jit/launch_runtime.hpp"
 #include "../../utils/hgtx.hpp"
+#include "gin_jit.hpp"
 
 namespace deep_ep::elastic {
 
@@ -90,7 +91,7 @@ static void launch_pp_send(const pcclDevComm_t& pccl_dev_comm,
         .num_max_inflight_tensors = num_max_inflight_tensors,
         .launch_args = jit::LaunchArgs(num_sms, 32, num_smem_bytes, 1, true)
     };
-    const auto code = PPSendRuntime::generate(args);
+    const auto code = gin_jit_source(args.pccl_dev_comm, PPSendRuntime::generate(args));
     const auto runtime = jit::compiler->build("pp_send", code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
     const profiler::hgtx_range range([&] {
         return fmt::format("[deepep]r:{} w:{} d:{} nb:{} mb:{} mi:{}",
@@ -179,7 +180,7 @@ static void launch_pp_recv(const pcclDevComm_t& pccl_dev_comm,
         .num_max_inflight_tensors = num_max_inflight_tensors,
         .launch_args = jit::LaunchArgs(num_sms, 32, num_smem_bytes, 1, true)
     };
-    const auto code = PPRecvRuntime::generate(args);
+    const auto code = gin_jit_source(args.pccl_dev_comm, PPRecvRuntime::generate(args));
     const auto runtime = jit::compiler->build("pp_recv", code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
     const profiler::hgtx_range range([&] {
         return fmt::format("[deepep]r:{} w:{} s:{} nb:{} mb:{} mi:{}",

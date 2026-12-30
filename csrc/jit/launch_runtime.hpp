@@ -40,10 +40,7 @@ public:
             include_hash = include_parser->get_hash_value(code);
 
         // TODO: optimize string concat performance
-        code = fmt::format("// Includes' hash value: {}\n{}", include_hash, code);
-        if (get_env<int>("EP_JIT_DEBUG", 0))
-            printf("Generated kernel code:\n%s\n", code.c_str());
-        return code;
+        return fmt::format("// Includes' hash value: {}\n{}", include_hash, code);
     }
 
     template <typename Args>
