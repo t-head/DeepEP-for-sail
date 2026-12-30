@@ -1,0 +1,28 @@
+{
+  "classification": {
+    "author_id": 326374054,
+    "base_ref": "main",
+    "head_sha": "eb0003778f6cc2afb40581eec0153531e1abd05d",
+    "input_fingerprint": "c628cec22a7819df152e8e85f93fcba1a7ef906a50928d64007b0720918f39d2",
+    "omitted_patches": [],
+    "pr_number": 63,
+    "proposal": {
+      "additional_modules": [
+        "v2-hybrid",
+        "v2-engram",
+        "v2-pp"
+      ],
+      "modules": [
+        "v2-runtime",
+        "v2-non-hybrid"
+      ],
+      "reason": "Primary is v2-runtime because shared JIT/runtime contracts changed: csrc/kernels/elastic/gin_jit.hpp adds gin_jit_source/collective_jit_source cache-key source specialization by communicator backend set, csrc/jit/compiler.hpp moves EP_JIT_DEBUG source printing into Compiler::build (affecting cache-hit/miss logging), and deep_ep/include/deep_ep/common/handle.cuh changes PCCLGin LSA store/add fallback instantiation with if constexpr + assert. Secondary is v2-non-hybrid since csrc/kernels/elastic/dispatch.hpp and combine.hpp now wrap generated source with collective_jit_source, changing non-hybrid EP kernel variant selection. Additional v2-hybrid is required because the same dispatch/combine launchers serve hybrid mode; v2-engram is affected via csrc/kernels/elastic/engram.hpp switching EngramFetch runtimes to gin_jit_source; v2-pp is affected via csrc/kernels/elastic/pp_send_recv.hpp switching PP send/recv runtimes to gin_jit_source."
+    },
+    "run_number": 218
+  },
+  "pending_run_id": 52670761264,
+  "reviewers": {
+    "v2-non-hybrid": 340404662,
+    "v2-runtime": 340404662
+  }
+}

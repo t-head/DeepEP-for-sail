@@ -7,7 +7,7 @@
   "v1-intranode": 340404662,
   "v1-low-latency": 341355176,
   "v2-hybrid": 340521072,
-  "v2-non-hybrid": 341354203,
-  "v2-runtime": 340521072,
+  "v2-non-hybrid": 340404662,
+  "v2-runtime": 340404662,
   "workflow": 340521072
 }
