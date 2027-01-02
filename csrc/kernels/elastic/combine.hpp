@@ -212,7 +212,7 @@ class CombineReduceEpilogueRuntime final : public jit::LaunchRuntime<CombineRedu
 public:
     struct Args {
         // Templated arguments
-        bool use_expanded_layout, allow_multiple_reduction, has_topk_weights;
+        bool use_expanded_layout, allow_multiple_reduction, has_topk_weights, use_compact_layout;
         int num_scaleout_ranks, num_scaleup_ranks;
         int hidden;
         int num_max_tokens_per_rank;
@@ -227,6 +227,8 @@ public:
         void* bias_1;
         int num_combined_tokens;
         int scaleout_rank_idx, scaleup_rank_idx;
+        int* dst_buffer_slot_idx;
+        const int* ce_recv_offsets;
 
         jit::LaunchArgs launch_args;
     };
@@ -238,9 +240,10 @@ public:
 using namespace deep_ep::elastic;
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&combine_reduce_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto ptr = reinterpret_cast<void*>(&combine_reduce_epilogue_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 )",                        args.use_expanded_layout, args.allow_multiple_reduction, args.has_topk_weights,
+                           args.use_compact_layout,
                            args.launch_args.grid_dim.first,
                            args.launch_args.num_threads / 32,
                            args.num_scaleout_ranks, args.num_scaleup_ranks,
@@ -250,6 +253,11 @@ static void __instantiate_kernel() {{
     }
 
     static void launch_impl(const jit::KernelHandle& kernel, const jit::LaunchConfigHandle& config, Args args) {
+        // launch_kernel takes the address of each argument. The kernel ABI
+        // copies the entire CombineOffsets<N> value from that address before
+        // returning, so later dispatches cannot invalidate a queued combine.
+        int unused = 0;
+        auto* offsets = args.use_compact_layout ? const_cast<int*>(args.ce_recv_offsets) : &unused;
         EP_HGGC_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
                                          args.combined_x,
                                          args.combined_topk_weights,
@@ -257,7 +265,9 @@ static void __instantiate_kernel() {{
                                          args.reduce_buffer,
                                          args.bias_0, args.bias_1,
                                          args.num_combined_tokens,
-                                         args.scaleout_rank_idx, args.scaleup_rank_idx));
+                                         args.scaleout_rank_idx, args.scaleup_rank_idx,
+                                         args.dst_buffer_slot_idx,
+                                         *offsets));
     }
 };
 
@@ -273,7 +283,16 @@ static void launch_combine_reduce_epilogue(void* combined_x,
                                            const int& scaleout_rank_idx, const int& scaleup_rank_idx,
                                            const int& num_sms, const int& num_smem_bytes,
                                            const bool& use_expanded_layout, const bool& allow_multiple_reduction,
-                                           const at::cuda::CUDAStream& stream) {
+                                           const at::cuda::CUDAStream& stream,
+                                           const bool& use_compact_layout = false, int* dst_buffer_slot_idx = nullptr,
+                                           const int* ce_recv_offsets = nullptr) {
+    if (use_compact_layout) {
+        EP_HOST_ASSERT(num_scaleout_ranks == 1 and not use_expanded_layout);
+        EP_HOST_ASSERT(num_combined_tokens == 0 or dst_buffer_slot_idx != nullptr);
+        EP_HOST_ASSERT(ce_recv_offsets != nullptr);
+        EP_HOST_ASSERT((hidden * sizeof(ppu_bfloat16)) % ptx::kNumBulkAlignBytes == 0);
+        EP_HOST_ASSERT(static_cast<int64_t>(num_scaleup_ranks) * num_max_tokens_per_rank <= 0x7fffffff);
+    }
     // Maximize shared memory utilization
     // Too many warps may cause performance degrade, so we limit into 1024
     const auto token_layout = layout::TokenLayout(hidden * sizeof(ppu_bfloat16), 0, 0, false);
@@ -285,6 +304,7 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .use_expanded_layout = use_expanded_layout,
         .allow_multiple_reduction = allow_multiple_reduction,
         .has_topk_weights = combined_topk_weights != nullptr,
+        .use_compact_layout = use_compact_layout,
         .num_scaleout_ranks = num_scaleout_ranks, .num_scaleup_ranks = num_scaleup_ranks,
         .hidden = hidden,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,
@@ -296,6 +316,8 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .bias_0 = bias_0, .bias_1 = bias_1,
         .num_combined_tokens = num_combined_tokens,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
+        .dst_buffer_slot_idx = dst_buffer_slot_idx,
+        .ce_recv_offsets = ce_recv_offsets,
         .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, false, false)
     };
     const auto code = CombineReduceEpilogueRuntime::generate(args);

@@ -120,6 +120,7 @@ public:
         int* psum_num_recv_tokens_per_scaleup_rank;
         int* psum_num_recv_tokens_per_expert;
         int* dst_buffer_slot_idx;
+        bool retain_ce_offsets;
         int* token_metadata_at_forward;
         int num_tokens;
         int sf_token_stride, sf_hidden_stride;
@@ -183,6 +184,7 @@ static void __instantiate_kernel() {{
                 args.psum_num_recv_tokens_per_scaleup_rank,
                 args.psum_num_recv_tokens_per_expert,
                 args.dst_buffer_slot_idx,
+                args.retain_ce_offsets,
                 args.num_tokens,
                 args.sf_token_stride, args.sf_hidden_stride,
                 args.pccl_dev_comm, args.pccl_window,
@@ -228,6 +230,7 @@ static void launch_dispatch(void* x, void* sf,
                             int* psum_num_recv_tokens_per_scaleup_rank,
                             int* psum_num_recv_tokens_per_expert,
                             int* dst_buffer_slot_idx,
+                            bool retain_ce_offsets,
                             int* token_metadata_at_forward,
                             const int& num_tokens, const int& num_max_tokens_per_rank,
                             const int& hidden, const int& elem_size,
@@ -315,6 +318,7 @@ static void launch_dispatch(void* x, void* sf,
         .psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank,
         .psum_num_recv_tokens_per_expert = psum_num_recv_tokens_per_expert,
         .dst_buffer_slot_idx = dst_buffer_slot_idx,
+        .retain_ce_offsets = retain_ce_offsets,
         .token_metadata_at_forward = token_metadata_at_forward,
         .num_tokens = num_tokens,
         .sf_token_stride = sf_token_stride, .sf_hidden_stride = sf_hidden_stride,
