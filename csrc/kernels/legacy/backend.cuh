@@ -18,6 +18,7 @@
 #include <deep_ep/legacy/common/backend_traits.cuh>
 
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
+#include <functional>
 #include <pccl.h>
 #include <pccl_device.h>
 
@@ -39,8 +40,13 @@ enum LegacyBackendKind : int {
 
 #ifdef DEEPEP_LEGACY_BACKEND_GIN
 
+namespace internode_ll {
+using GinWorldBarrier = std::function<void(hggcStream_t, const ActiveBackend::Handle&)>;
+GinWorldBarrier prepare_gin_world_barrier();
+}  // namespace internode_ll
+
 // Device-side GIN handles, published once by Buffer::sync() (which owns the comm /
-// dev-comm / window) and read by the AOT and JIT launchers. A process-wide
+// dev-comm / window) and read by the JIT launchers. A process-wide
 // singleton mirrors the existing `sailshmem::cpu_rdma_team` global so host launcher
 // signatures don't need a backend argument.
 struct LegacyBackendState {
@@ -48,7 +54,10 @@ struct LegacyBackendState {
     pcclWindow_t pccl_window{};
 };
 
-LegacyBackendState& legacy_backend_state();
+inline LegacyBackendState& legacy_backend_state() {
+    static LegacyBackendState state;
+    return state;
+}
 
 #endif  // DEEPEP_LEGACY_BACKEND_GIN
 
@@ -73,20 +82,6 @@ inline ActiveBackend::Handle active_backend_handle(int32_t rdma_team) {
 // Select once per LL launch, not per WQE/notification. Every supported path has
 // the same specialization rule; mixed QP protocols keep per-QP dispatch.
 // Unsupported device layouts are rejected during LL initialization.
-template <typename Launch>
-inline void with_ll_backend(Launch&& launch) {
-#ifdef DEEPEP_LEGACY_BACKEND_GIN
-    launch(ActiveBackend{});
-#else
-    switch (sailshmem::ll_single_device_path()) {
-        case QP_DATA_PATH_MLX5: launch(SailshmemLLBackend<QP_DATA_PATH_MLX5>{}); break;
-        case QP_DATA_PATH_EIC: launch(SailshmemLLBackend<QP_DATA_PATH_EIC>{}); break;
-        case QP_DATA_PATH_TROCE: launch(SailshmemLLBackend<QP_DATA_PATH_TROCE>{}); break;
-        default: launch(ActiveBackend{}); break;
-    }
-#endif
-}
-
 inline const char* ll_backend_type_name() {
 #ifndef DEEPEP_LEGACY_BACKEND_GIN
     switch (sailshmem::ll_single_device_path()) {

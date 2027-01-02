@@ -26,7 +26,7 @@ public:
         bool is_cached_dispatch;
         uint8_t scale_layout;  // MXFP4_COL_MAJOR_LAYOUT => uint16_t, else float
 
-        // Runtime kernel parameters (matches `dispatch` kernel signature in internode.cu)
+        // Runtime kernel parameters
         void* recv_x;          // int4*
         void* recv_x_scales;
         int64_t* recv_topk_idx;
@@ -106,7 +106,7 @@ static void __instantiate_kernel() {{
         set_dispatch_strategy(kernel, &dispatch_config);
 
         // Build PPU-specific launch config (HGlaunchConfigAD) — internode dispatch uses
-        // plain SETUP_LAUNCH_CONFIG (cooperative + yield only, no sched_preference)
+        // Cooperative launch with yield only, no scheduling preference.
         auto& env_cache = getKernelEnvCache();
         HGlaunchConfigAD config = {
             static_cast<unsigned>(la.grid_dim.first), 1, 1,
@@ -203,9 +203,9 @@ public:
         bool low_latency_mode;
         bool use_aiu;
         // dtype is hard-coded as ppu_bfloat16; combine host function asserts type == HGGC_R_16BF.
-        // kNumCombineForwarderWarps is hard-coded as 22 (matches AOT host function).
+        // kNumCombineForwarderWarps is hard-coded as 22.
 
-        // Runtime kernel parameters (matches `combine` kernel signature in internode.cu)
+        // Runtime kernel parameters
         void* combined_x;            // int4*
         float* combined_topk_weights;
         const bool* is_combined_token_in_rank;
@@ -343,30 +343,6 @@ static void __instantiate_kernel() {{
 };
 
 // ============================================================================
-// Helper: build a 2-attr HGlaunchConfigAD (cooperative + yield) matching
-// SETUP_LAUNCH_CONFIG in launch.cuh. Used by all 3 internode helpers below.
-// ============================================================================
-inline HGlaunchConfigAD make_internode_helper_launch_config(HGlaunchAttributeAD (&attr)[2],
-                                                           int grid, int threads, hggcStream_t stream) {
-    auto& env_cache = getKernelEnvCache();
-    HGlaunchConfigAD config = {
-        static_cast<unsigned>(grid), 1, 1,
-        static_cast<unsigned>(threads), 1, 1,
-        0,
-        stream,
-        nullptr, 0
-    };
-    attr[0].id = HGAD_LAUNCH_ATTRIBUTE_COOPERATIVE;
-    attr[0].value.cooperative = 1;
-    attr[1].id = HGAD_LAUNCH_ATTRIBUTE_YIELD_MULTIPROCESSOR;
-    attr[1].value.yieldMultiprocessor = env_cache.disperse ?
-                                    HGAD_YIELD_MULTIPROCESSOR_DISPERSE : HGAD_YIELD_MULTIPROCESSOR_NONE;
-    config.attrs = attr;
-    config.numAttrs = 2;
-    return config;
-}
-
-// ============================================================================
 // Legacy Internode Get-Dispatch-Layout JIT Runtime
 // Kernel: get_dispatch_layout<256, 32, 16, kNumRanksPerNode>(...)
 // Launch: grid = ceil(num_experts/32) + ceil(num_ranks/16), block = 256
@@ -410,7 +386,7 @@ static void __instantiate_kernel() {{
         const auto kernel = jit::get_driver_function(kernel_handle);
         const auto& la = args.launch_args;
         HGlaunchAttributeAD attr[2];
-        HGlaunchConfigAD config = make_internode_helper_launch_config(attr, la.grid_dim.first, la.num_threads, args.stream);
+        HGlaunchConfigAD config = make_helper_launch_config(attr, la.grid_dim.first, la.num_threads, args.stream);
 
         void* kernel_args[] = {
             (void*)&args.topk_idx,
@@ -501,7 +477,7 @@ static void __instantiate_kernel() {{
         const auto kernel = jit::get_driver_function(kernel_handle);
         const auto& la = args.launch_args;
         HGlaunchAttributeAD attr[2];
-        HGlaunchConfigAD config = make_internode_helper_launch_config(attr, la.grid_dim.first, la.num_threads, args.stream);
+        HGlaunchConfigAD config = make_helper_launch_config(attr, la.grid_dim.first, la.num_threads, args.stream);
 
         auto comm_handle = active_backend_handle(args.rdma_team);
         void* comm_handle_ptr = (void*)&comm_handle;
@@ -601,7 +577,7 @@ static void __instantiate_kernel() {{
         const auto kernel = jit::get_driver_function(kernel_handle);
         const auto& la = args.launch_args;
         HGlaunchAttributeAD attr[2];
-        HGlaunchConfigAD config = make_internode_helper_launch_config(attr, la.grid_dim.first, la.num_threads, args.stream);
+        HGlaunchConfigAD config = make_helper_launch_config(attr, la.grid_dim.first, la.num_threads, args.stream);
 
         auto comm_handle = active_backend_handle(args.rdma_team);
         void* comm_handle_ptr = (void*)&comm_handle;

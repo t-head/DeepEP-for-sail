@@ -27,6 +27,8 @@ int init(const std::vector<uint8_t> &root_unique_id_val,
 
 void* alloc(const size_t& size, const size_t& alignment);
 
+void prepare_low_latency(void* ptr, size_t size, int num_ranks);
+
 void free(void* ptr);
 
 void barrier();

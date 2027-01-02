@@ -78,8 +78,7 @@ class Buffer:
                 otherwise, the resources will be released by the destructor.
                 Note: Releasing resources in the destructor may cause Python's exception handling process to hang.
             backend: the internode communication backend, `'sailshmem'` or `'pccl_gin'`. Defaults to the one this
-                DeepEP was built with (see `DEEPEP_BACKEND` in `setup.py`); requesting the other one is an error,
-                as only the compiled backend's kernels exist in the extension.
+                DeepEP was built with (see `DEEPEP_BACKEND` in `setup.py`). The JIT uses the same backend.
             comm: the mpi4py.MPI.Comm communicator if group is absent.
         """
 
@@ -126,9 +125,7 @@ class Buffer:
 
         self.explicitly_destroy = explicitly_destroy
 
-        # Backend selection (legacy path only): 'sailshmem' | 'pccl_gin'. Fixed at build
-        # time -- `_C` only carries the compiled backend's kernels -- so default to it and
-        # reject a mismatch here, where the message can name the rebuild knob.
+        # Host and JIT code must use the same Legacy backend selected at build time.
         # Env var DEEPEP_BACKEND overrides the constructor argument.
         compiled_backend = _C.get_compiled_backend()
         backend = os.getenv('DEEPEP_BACKEND', backend) or compiled_backend

@@ -175,12 +175,12 @@ Evaluate every category, applying only checks relevant to the diff. Prioritize i
 **Backend/build selection**
 - Distinguish native HGGC builds from compatibility-mode builds: compiler/API family, feature guards, headers, link libraries, architecture mappings, packaging, and JIT loading must agree.
 - Select SailSHMEM headers for the actual HGGC compiler/API family; do not mix compatibility-facing and native headers indiscriminately.
-- Keep host JIT/AOT eligibility consistent with device guards. Native PPU AIU support at arch100/150 is distinct from asynchronous TMA selection above150; compatibility capability numbers are not proof of native hardware instruction support.
+- Keep host JIT eligibility consistent with device guards. Native PPU AIU support at arch100/150 is distinct from asynchronous TMA selection above150; compatibility capability numbers are not proof of native hardware instruction support.
 - Query the current device when choosing capabilities; avoid a process-global cached choice that can select another device's instruction path.
 - Preserve unsupported-configuration assertions or established fallbacks. Verify all advertised specializations compile and that host/device dual-use helpers avoid backend-only intrinsics on the wrong side.
 - Prefer supported native intrinsics over superficially equivalent emulated assembly when warranted. Preserve empty-mask results and operand preconditions when replacing instructions such as `bfind` with `__clz`.
 - Publish JIT/cache/conversion outputs only after complete success. Preserve staged conversion, rollback, and incomplete-output detection; retries of RDC compilation must isolate intermediates and repeat the whole compile/device-link transaction when needed.
-- Review build, dependency, packaging, or CI rules only when the diff changes their behavior. Check supported HGGC targets and AOT/JIT modes separately; require only the compiler and toolkit dependencies needed by the selected target.
+- Review build, dependency, packaging, or CI rules only when the diff changes their behavior. Check supported HGGC targets and runtime JIT dependencies separately. Require only the compiler and toolkit dependencies needed by the selected target.
 
 ### 3.10 Official DeepEP Style, Naming, and Maintainability
 
@@ -211,7 +211,7 @@ Evaluate every category, applying only checks relevant to the diff. Prioritize i
 
 **Profiling and performance evidence**
 - Parse supported profiler units (`us`, `ms`, `s`) without dropping slow cases: match longer suffixes first, remove only the matched suffix, reject unsupported tokens, and preserve each helper's return ordering/aggregation contract.
-- Report baseline/candidate revisions, provider/SDK, topology and communication groups, dtype/shape, SM/channel/QP settings, publication intervals, unroll/stage choices, JIT/AOT mode, warmup, repetitions, and actual correctness coverage.
+- Report baseline/candidate revisions, provider/SDK, topology and communication groups, dtype/shape, SM/channel/QP settings, publication intervals, unroll/stage choices, JIT cache state, warmup, repetitions, and actual correctness coverage.
 - Define timing boundaries and bandwidth numerator: main-kernel versus end-to-end latency; logical versus physical bytes; local traffic inclusion; padding exclusion/inclusion. Do not present logical scaleout bandwidth as measured NIC wire bandwidth.
 - Check rank launch synchronization, capture/profiler effects, and all-rank completion. Separate compilation, host models, converted builds, native execution, bypass timing, and full correctness validation.
 - Preserve repeated-run regressions and unconfirmed causes alongside gains. Do not substitute intermediate-version or series-level results for an isolated A/B measurement of the reviewed revision.

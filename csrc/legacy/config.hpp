@@ -33,6 +33,7 @@ inline uint get_hgml_device_count() {
 inline void shutdown_hgml() {
     if (hgml_initialized) {
         HGML_CHECK(hgmlShutdown());
+        hgml_initialized = false;
     }
 }
 
