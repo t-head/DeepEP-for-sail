@@ -1,0 +1,22 @@
+{
+  "classification": {
+    "author_id": 359605308,
+    "base_ref": "main",
+    "head_sha": "cfa96b3526b4d107b9b39cb3576a44f1d10368fc",
+    "input_fingerprint": "ac928516887f2f15ea7e589e963cf10f7cc33135273390adcdd8b8a208cc8b09",
+    "omitted_patches": [],
+    "pr_number": 65,
+    "proposal": {
+      "additional_modules": [],
+      "modules": [
+        "ci"
+      ],
+      "reason": "Primary is **ci**: `.github/workflows/deepep-daily.yml` changes CI orchestration by making job and cluster-run timeouts conditional for `oam810e_eic` (1470->2910 and 1440->2880 minutes) and adding EIC worker resource request/limit `hugepages_1gi: 8Gi` in `container_options`. `.github/xtest/daily/README.md` is aligned CI documentation for those same Daily workflow runtime/resource settings, not a library/provider protocol change."
+    },
+    "run_number": 224
+  },
+  "pending_run_id": 53246840766,
+  "reviewers": {
+    "ci": 340459893
+  }
+}
