@@ -473,6 +473,9 @@ def test_loop(local_rank: int, num_local_ranks: int, args):
     dist.destroy_process_group()
 
 if __name__ == '__main__':
+    # This test explicitly exercises the RDMA internode path (asserting `num_tokens_per_rdma_rank`
+    # and RDMA bandwidth), so default to `DEEPEP_USE_INTERNODE=1` unless the caller overrides it.
+    os.environ.setdefault('DEEPEP_USE_INTERNODE', '1')
     parser = argparse.ArgumentParser()
     parser.add_argument('--no-port-balance', dest='port_balance', action='store_false',
                         help='disable Best replay and port sampling; use the same option on all nodes')
