@@ -102,8 +102,10 @@ struct PCCLGin {
         if (dst_ptr != nullptr) {
             // NOTES: local rank (or even NVLink-connected) for tag rail can also bypass
             ptx::red_add_rel_sys(dst_ptr, value);
+        } else if constexpr (std::is_same_v<team_t, pcclTeamTagLsa>) {
+            // An LSA peer must be directly accessible. Never instantiate the GIN fallback.
+            EP_DEVICE_ASSERT(dst_ptr != nullptr);
         } else {
-            EP_DEVICE_ASSERT((not std::is_same_v<team_t, pcclTeamTagLsa>));
             EP_DEVICE_ASSERT((std::is_same_v<dtype_t, int64_t>) or (std::is_same_v<dtype_t, uint64_t>));
             // TODO(PCCL): support all dtypes
             gin.signal(TEAM_WORLD_RAIL(), dst_rank_idx,
@@ -217,8 +219,9 @@ struct PCCLGin {
         const auto dst_ptr = get_sym_ptr<team_t>(sym_ptr, dst_rank_idx);
         if (dst_ptr != nullptr) {
             ptx::st_relaxed_sys(dst_ptr, value);
+        } else if constexpr (std::is_same_v<team_t, pcclTeamTagLsa>) {
+            EP_DEVICE_ASSERT(dst_ptr != nullptr);
         } else {
-            EP_DEVICE_ASSERT((not std::is_same_v<team_t, pcclTeamTagLsa>));
             gin.putValue(TEAM_WORLD_RAIL(),
                          dst_rank_idx,
                          pccl_window, reinterpret_cast<int64_t>(sym_ptr) - lsa_base_ptr,

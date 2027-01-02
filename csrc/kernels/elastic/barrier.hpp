@@ -9,6 +9,7 @@
 #include "../../jit/compiler.hpp"
 #include "../../jit/launch_runtime.hpp"
 #include "../../utils/hgtx.hpp"
+#include "gin_jit.hpp"
 
 namespace deep_ep::elastic {
 
@@ -75,7 +76,7 @@ static void launch_barrier(const pcclDevComm_t& pccl_dev_comm, const pcclWindow_
         .workspace = workspace,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
         .launch_args = jit::LaunchArgs(num_sms, kNumThreads, 0, 1, true)};
-    const auto code = BarrierRuntime::generate(args);
+    const auto code = collective_jit_source(pccl_dev_comm, is_scaleup_nvlink, num_scaleout_ranks, BarrierRuntime::generate(args));
     const auto runtime = jit::compiler->build("barrier", code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
     const profiler::hgtx_range range([&] {
         return fmt::format("[deepep]r:{} w:{} so:{} su:{} "

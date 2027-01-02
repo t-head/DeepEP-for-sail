@@ -9,6 +9,7 @@
 #include "../../jit/compiler.hpp"
 #include "../../jit/launch_runtime.hpp"
 #include "../../utils/hgtx.hpp"
+#include "gin_jit.hpp"
 #include "../dispatch_config.hpp"
 
 namespace deep_ep::elastic {
@@ -323,7 +324,7 @@ static void launch_dispatch(void* x, void* sf,
         .workspace = workspace, .mapped_host_workspace = mapped_host_workspace,
         .scaleout_rank_idx = scaleout_rank_idx, .scaleup_rank_idx = scaleup_rank_idx,
         .launch_args = jit::LaunchArgs(num_sms, num_threads, num_smem_bytes, 1, true)};
-    const auto code = DispatchRuntime::generate(args);
+    const auto code = collective_jit_source(pccl_dev_comm, is_scaleup_nvlink, num_scaleout_ranks, DispatchRuntime::generate(args));
     const auto runtime = jit::compiler->build("dispatch", code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
     set_kernel_dispatch_config(runtime->kernel, KERNEL_DISPATCH_AUTO,
                                /*one_batch_per_ce=*/1, /*d2d_disp_ping_pong_en=*/1);

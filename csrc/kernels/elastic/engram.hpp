@@ -10,6 +10,7 @@
 #include "../../jit/compiler.hpp"
 #include "../../jit/launch_runtime.hpp"
 #include "../../utils/hgtx.hpp"
+#include "gin_jit.hpp"
 
 namespace deep_ep::elastic {
 
@@ -84,7 +85,7 @@ static void launch_engram_fetch(const pcclDevComm_t& pccl_dev_comm, const pcclWi
         .last_gin_requests = last_gin_requests,
         .num_tokens = num_tokens,
         .launch_args = jit::LaunchArgs(num_qps, kNumEngramFetchThreads)};
-    const auto code = EngramFetchRuntime::generate(args);
+    const auto code = gin_jit_source(args.pccl_dev_comm, EngramFetchRuntime::generate(args));
     const auto runtime = jit::compiler->build("engram_fetch", code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
     const profiler::hgtx_range range([&] {
         return fmt::format("[deepep]t:{} h:{} w:{} er:{} q:{}",
@@ -140,7 +141,7 @@ static void launch_engram_fetch_wait(pcclGinRequest_t* last_gin_requests,
         .pccl_window = pccl_window,
         .last_gin_requests = last_gin_requests,
         .launch_args = jit::LaunchArgs(num_qps, kNumEngramFetchWaitThreads)};
-    const auto code = EngramFetchWaitRuntime::generate(args);
+    const auto code = gin_jit_source(args.pccl_dev_comm, EngramFetchWaitRuntime::generate(args));
     const auto runtime = jit::compiler->build("engram_fetch_wait", code, /*init_sailshmem=*/false, /*skip_rdc=*/true);
     const profiler::hgtx_range range([&] {
         return fmt::format("[deepep]w:{} q:{}", num_ranks, num_qps);
