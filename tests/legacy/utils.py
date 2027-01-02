@@ -1,4 +1,6 @@
+import collections
 import inspect
+import math
 import numpy as np
 import os
 import sys
@@ -240,51 +242,53 @@ class suppress_stdout_stderr:
 
 def bench_kineto(fn, kernel_names, num_tests: int = 30, suppress_kineto_output: bool = False,
                  trace_path: Optional[str] = None, barrier_comm_profiling: bool = False, args = None):
+    assert isinstance(kernel_names, (str, tuple))
+    assert num_tests > 0
+    is_tupled = isinstance(kernel_names, tuple)
+    kernel_names = (kernel_names, ) if isinstance(kernel_names, str) else kernel_names
+    assert len(kernel_names) > 0 and all(isinstance(name, str) and name for name in kernel_names)
+
+    def run_iterations():
+        # NOTES: use a large kernel and a barrier to eliminate the unbalanced CPU launch overhead
+        if barrier_comm_profiling:
+            lhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
+            rhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
+            lhs @ rhs
+            dist.all_reduce(torch.ones(1, dtype=torch.float, device='cuda'))
+        for _ in range(num_tests):
+            if args and not args.without_barrier:
+                dist.all_reduce(torch.ones(1, dtype=torch.float, device='cuda'))
+            fn()
+
     # Profile
     suppress = suppress_stdout_stderr if suppress_kineto_output else empty_suppress
     with suppress():
-        schedule = torch.profiler.schedule(wait=0, warmup=1, active=1, repeat=1)
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA], schedule=schedule) as prof:
-            for i in range(2):
-                # NOTES: use a large kernel and a barrier to eliminate the unbalanced CPU launch overhead
-                if barrier_comm_profiling:
-                    lhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
-                    rhs = torch.randn((8192, 8192), dtype=torch.float, device='cuda')
-                    lhs @ rhs
-                    dist.all_reduce(torch.ones(1, dtype=torch.float, device='cuda'))
-                for _ in range(num_tests):
-                    if args and not args.without_barrier:
-                        dist.all_reduce(torch.ones(1, dtype=torch.float, device='cuda'))
-                    fn()
-                prof.step()
-
-    # Parse the profiling table
-    assert isinstance(kernel_names, str) or isinstance(kernel_names, tuple)
-    is_tupled = isinstance(kernel_names, tuple)
-    prof_lines = prof.key_averages().table(sort_by='cuda_time_total', max_name_column_width=100).split('\n')
-    kernel_names = (kernel_names, ) if isinstance(kernel_names, str) else kernel_names
-    assert all([isinstance(name, str) for name in kernel_names])
-    for name in kernel_names:
-        assert sum([name in line for line in prof_lines]) == 1, f'Errors of the kernel {name} in the profiling table'
+        # Finish warmup before recording so warmup kernels cannot enter the active trace
+        run_iterations()
+        torch.cuda.synchronize()
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+            run_iterations()
+            torch.cuda.synchronize()
 
     # Save chrome traces
     if trace_path is not None:
         prof.export_chrome_trace(trace_path)
 
-    # Return average kernel times
-    units = {'ms': 1e3, 'us': 1e6, 's': 1.0}
+    # Read raw device events instead of parsing the width-limited, unit-rounded profiler table
+    events = [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
     kernel_times = []
     for name in kernel_names:
-        for line in prof_lines:
-            if name in line:
-                time_str = line.split()[-2]
-                for unit, scale in sorted(units.items(), key=lambda item: len(item[0]), reverse=True):
-                    if time_str.endswith(unit):
-                        kernel_times.append(float(time_str[:-len(unit)]) / scale)
-                        break
-                else:
-                    raise ValueError(f'Unsupported profiler time {time_str!r} for kernel {name!r}')
-                break
+        matched = [e for e in events if name in e.name]
+        matched_names = sorted({e.name for e in matched})
+        if len(matched_names) != 1 or len(matched) != num_tests:
+            observed = dict(collections.Counter(e.name for e in events))
+            raise RuntimeError(f'{name}: expected {num_tests} samples of one kernel, '
+                               f'got {len(matched)} samples from {matched_names}; '
+                               f'observed device events: {observed}')
+        samples_us = [e.device_time for e in matched]
+        if not all(math.isfinite(t) and t > 0 for t in samples_us):
+            raise ValueError(f'{name}: invalid device times (us): {samples_us}')
+        kernel_times.append(sum(samples_us) / num_tests / 1e6)
     return tuple(kernel_times) if is_tupled else kernel_times[0]
 
 """
