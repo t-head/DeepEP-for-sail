@@ -625,7 +625,7 @@ jobs:
     runs-on: k8s-runner-group-cpu-thead
     container:
       image: ghcr.io/actions/actions-runner:latest
-    timeout-minutes: 1470
+    timeout-minutes: ${{ matrix.platform == 'oam810e_eic' && 2910 || 1470 }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.daily_matrix) }}
@@ -699,13 +699,14 @@ jobs:
           rack_count: ${{ matrix.rack_count }}
           segment_policy: ${{ matrix.segment_policy }}
           namespace: ppu-sched
-          timeout_minutes: 1440
+          timeout_minutes: ${{ matrix.platform == 'oam810e_eic' && 2880 || 1440 }}
           dmesg_policy: never
           log_dir: /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}/deepep-daily/${{ matrix.id }}/scheduler
           container_options: |
             privileged: true
             host_network: true
             dns_policy: ClusterFirstWithHostNet
+            ${{ matrix.platform == 'oam810e_eic' && 'hugepages_1gi: 8Gi' || '' }}
           host_volumes: >-
             /dev/infiniband:/dev/infiniband,
             /wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:/mnt/wl_nas/github/comm/${{ github.run_id }}-${{ github.run_attempt }}:rw

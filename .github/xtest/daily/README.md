@@ -60,10 +60,15 @@ python3 -B -m unittest discover -s .github/xtest/daily -p 'test_*.py'
 Shards contain up to 64 cases. In-rack SHM shards use `same`; only the three
 4-node `multi2rack` plans are selected, with `spread` and `rack_count: 2`, in
 `full` and `smoke`. Every V2/V2 SM smoke shard runs `test_ep.py` to exercise
-`v2.ep.*` metrics end to end through NAS write and read-back. 810E EIC shards stay in the same ICN segment. `cluster-run` installs the tested
-wheel on every worker. The master launches each case on every node with the
-scheduler-assigned node rank and waits for all ranks before launching the next
-case. The test uses the worker image's RDMA stack, not the internal suite's
+`v2.ep.*` metrics end to end through NAS write and read-back. 810E EIC shards
+stay in the same ICN segment. Each EIC worker requests and limits
+`hugepages-1Gi` to `8Gi` via `cluster-run`. The EIC shard has 48 hours for
+scheduling and execution combined; the Actions job allows another 30 minutes
+for preparation and cleanup. M890P worker resources and timeouts are unchanged.
+
+`cluster-run` installs the tested wheel on every worker. The master launches
+each case on every node with the scheduler-assigned node rank and waits for all
+ranks before launching the next case. The test uses the worker image's RDMA stack, not the internal suite's
 optional RDMA package upgrade.
 
 The selected source plans use `DeepEPDataCollector` to parse and average
