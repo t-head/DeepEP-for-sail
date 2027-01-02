@@ -24,7 +24,7 @@ DeepEP-for-sail adapts these capabilities to T-Head PPU hardware, ICN Link, the 
   - **Legacy V1**: build-time choice of `sailshmem` or `pccl_gin`.
   - **V2**: PCCL GIN, independently of the selected Legacy backend.
 - **Kernel compilation**
-  - **Legacy V1**: AOT and JIT implementations; JIT is the current default.
+  - **Legacy V1**: JIT for Dispatch, Direct Dispatch, Combine, and their layout and notification kernels. Low-latency cleanup, GIN barrier, and sleep are built into the extension.
   - **V2**: runtime JIT through HGCC.
 - **Scale-up communication**
   - **Legacy V1**: ICN Link; up to 16 participating PPUs per host, and ICN-only domains spanning up to 64 PPUs through ICN Switch.
@@ -200,14 +200,6 @@ DEEPEP_LAUNCHER_TEST_BACKEND=nccl python tests/test_distributed_launcher.py
 ```bash
 DEEPEP_BACKEND=pccl_gin python setup.py bdist_wheel
 python -m pip install --no-deps dist/deep_ep-*.whl
-```
-
-Legacy heavyweight AOT kernels are **disabled by default** (`DEEPEP_DISABLE_AOT=1`), and execution defaults to JIT. To build both AOT and JIT implementations and explicitly use Legacy AOT:
-
-```bash
-DEEPEP_DISABLE_AOT=0 DEEPEP_BACKEND=sailshmem python setup.py bdist_wheel
-python -m pip install --no-deps dist/deep_ep-*.whl
-DEEPEP_USE_JIT=0 python tests/legacy/test_intranode.py --num-pernode 8
 ```
 
 Building a wheel still compiles the host extension and device-side helpers; JIT does not make installation completely compilation-free. Before graph capture, warm up each required kernel configuration outside capture so compilation and loading have completed.
@@ -470,7 +462,6 @@ Communication-library-specific NIC/provider settings are configured in sailSHMEM
 | Variable | Default | Description |
 | :---: | :---: | :---: |
 | `DEEPEP_BACKEND` | Compiled backend | `sailshmem` or `pccl_gin`; overrides the `Buffer(backend=...)` argument, but must match the wheel |
-| `DEEPEP_USE_JIT` | `1` | Select Legacy JIT; `0` selects AOT only if it was included at build time |
 | `DEEPEP_DISABLE_NETWORK` | `0` | Skip Legacy sailSHMEM network initialization for an ICN-only deployment; cannot make RDMA traffic work without a network |
 | `DEEPEP_NUM_MAX_ICN_PEERS` | Detected device count | Override ICN-domain sizing; cross-host intranode mode requires a value equal to the EP group size, at most `64`, with full peer reachability |
 | `DEEPEP_NUM_QPS` | Derived | Legacy PCCL GIN context count; Python defaults to `max(num_qps_per_rank // 4, 4)` |
@@ -482,7 +473,7 @@ Communication-library-specific NIC/provider settings are configured in sailSHMEM
 | `DEEPEP_DISPATCH_TOKEN_BALANCED` | Auto (`1` for ICN-only, `0` otherwise) | Token-balanced low-latency dispatch scheduling; set `1` or `0` to override |
 | `DEEPEP_COMBINE_TOKEN_BALANCED` | `1` | Token-balanced low-latency combine is enabled by default. Set to `0` on all ranks to disable it. |
 | `DEEPEP_COMBINE_NUM_SMS` / `DEEPEP_COMBINE_NUM_WARPS` | `0` (automatic) | Override supported low-latency combine launch geometry; values must satisfy kernel constraints |
-| `DEEPEP_COMBINE_TOPK_FALLBACK` | `0` | Force dynamic TopK for AOT combine comparison/debugging |
+| `DEEPEP_COMBINE_TOPK_FALLBACK` | `0` | Force dynamic TopK for low-latency Combine comparison and debugging |
 | `DEEPEP_COMBINE_QUANT_TYPE` | Unset | Override low-latency combine communication type: `bf16`, `int8`, or `fp8` |
 | `DEEPEP_COMBINE_QUANT_SIZE` | Unset | Override low-latency combine quantization size: `128` or `512` |
 | `DEEPEP_PROFILER_ENABLE` | `0` | Enable Legacy low-latency kernel-stage profiler setup |
@@ -523,13 +514,12 @@ The PPU JIT compiler is HGCC. Top-k index encoding must agree with the installed
 | `PCCL_HOME` | Auto-detected if possible | PCCL root used by build probing and runtime discovery |
 | `EP_PCCL_ROOT_DIR` | Auto-detected if possible | Explicit PCCL root for package/runtime discovery |
 | `DEEPEP_BACKEND` | `sailshmem` | Compile exactly one Legacy communication backend |
-| `DEEPEP_DISABLE_AOT` | `1` | Exclude heavyweight Legacy AOT dispatch/combine instantiations and force runtime JIT |
 | `DEEPEP_PPU_ARCHS` | Multi-platform targets | SDK target selection for the supported 810, 810E, and M890 platforms |
 | `PYTORCH_SAIL_ARCH` | Derived from SDK targets | HGCC target selection; must agree with `DEEPEP_PPU_ARCHS` |
 | `DEEPEP_MULTI_ARCH_COMPILE` | Derived from targets | If explicitly set, use `1` for multiple SDK targets and `0` for a single target |
 | `DEEPEP_BUILD_MODE` | `sdk` | SDK build uses `PPU_SDK`; non-SDK build uses `OUTPUT_DIR` |
 | `DEEPEP_RELEASE` / `DEEPEP_STRIP` | `1` | Release/path-remapping controls; `DEEPEP_RELEASE` takes precedence |
-| `DISABLE_AGGRESSIVE_PTX_INSTRS` | `1` | Disable unsupported aggressive cache-hint instructions in Legacy AOT; PPU JIT also disables them |
+| `DISABLE_AGGRESSIVE_PTX_INSTRS` | `1` | Disable aggressive cache hints in the extension. PPU JIT always disables them |
 
 For a platform-specific build, use the target identifiers from the SDK/build environment matching your 810, 810E, or M890 deployment. These build variables take SDK target identifiers, not product model names; keep their settings consistent.
 

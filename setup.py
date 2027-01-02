@@ -145,8 +145,6 @@ if __name__ == '__main__':
 
     # Build-time communication backend selection for the legacy internode path:
     # exactly one of sailSHMEM / PCCL GIN.
-    #  - Every internode dispatch/combine/notify kernel is templated on the backend,
-    #    so building both doubles the AOT instantiations (compile time, wheel size).
     #  - Only the selected backend's headers and libraries are pulled in, so a
     #    sailSHMEM build needs no PCCL at all (GIN requires a very recent PCCL that
     #    exposes pcclGin / pcclDevComm / pcclWindow), and symmetrically a GIN build
@@ -212,29 +210,7 @@ if __name__ == '__main__':
         hgcc_flags.append('-DDEEPEP_ENABLE_V2')
 
     sources = ['csrc/python_api.cpp',
-               'csrc/kernels/legacy/intranode_aot.cu', 'csrc/kernels/legacy/internode_aot.cu',
-               'csrc/kernels/legacy/internode_ll_aot.cu', 'csrc/kernels/legacy/internode_ll_direct.cu',
-               # The internode_ll dispatch and per-num_topk combine template
-               # families live in their own translation units so ninja compiles
-               # them concurrently. Instantiated from a single .cu they serialize
-               # inside one hgcc invocation and dominate the wheel build wall
-               # clock, no matter how many cores the builder has.
-               'csrc/kernels/legacy/internode_ll_dispatch_aot.cu',
-               # Dispatch send mapping: one warp per top-k slot (above) and the
-               # warp-strided fallback for geometries with fewer warps than
-               # top-k slots (below). Two objects for the same reason as the
-               # combine num_topk split; each instantiates the whole
-               # hidden x quant_size family.
-               'csrc/kernels/legacy/internode_ll_dispatch_aot_multislot.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk4.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk6.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk7.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk8.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk10.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk11.cu',
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk16.cu',
-               # num_topk fallback (kNumTopk == 0, runtime num_topk).
-               'csrc/kernels/legacy/internode_ll_combine_aot_topk_dynamic.cu',
+               'csrc/kernels/legacy/internode_ll_aot.cu',
                'csrc/kernels/legacy/internode_ll_jit_host.cpp',
                'csrc/kernels/legacy/intranode_jit_host.cpp',
                'csrc/kernels/legacy/internode_jit_host.cpp']
@@ -286,16 +262,6 @@ if __name__ == '__main__':
     if int(os.getenv('BYPASS_ICN', '0')):
         cxx_flags.append('-DBYPASS_ICN')
         hgcc_flags.append('-DBYPASS_ICN')
-
-    # Build-time switch: when DEEPEP_DISABLE_AOT=1, skip all heavy AOT template
-    # instantiations (dispatch_aot/combine_aot) for intranode, internode, and
-    # internode_ll kernels.  The lightweight helpers (barrier, notify_dispatch,
-    # cached_notify, get_dispatch_layout, clean_low_latency_buffer, etc.) are
-    # always compiled.  At runtime the JIT path is used unconditionally.
-    # This reduces compile time from ~460s to ~63s and whl size from 138M to 91M.
-    if int(os.getenv('DEEPEP_DISABLE_AOT', '1')):
-        cxx_flags.append('-DDEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE')
-        hgcc_flags.append('-DDEEPEP_LEGACY_NO_AOT_DISPATCH_COMBINE')
 
     ppu_archs = os.environ.get('DEEPEP_PPU_ARCHS', 'ppu001,ppu0015')
     if ppu_archs not in ('ppu001', 'ppu0015', 'ppu001,ppu0015'):

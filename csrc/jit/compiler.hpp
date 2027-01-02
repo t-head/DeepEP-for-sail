@@ -102,6 +102,14 @@ public:
         flags += " -DENABLE_PROFILER";
 #endif
 
+        // Propagate the build-time bypass flags to Legacy internode JIT kernels.
+#ifdef BYPASS_ICN
+        flags += " -DBYPASS_ICN";
+#endif
+#ifdef BYPASS_RDMA
+        flags += " -DBYPASS_RDMA";
+#endif
+
         // Mirror the AOT backend selection: backend_traits.cuh only declares the
         // backend this build was configured for, so a JIT kernel compiled without
         // this macro would name a struct that does not exist in its own
